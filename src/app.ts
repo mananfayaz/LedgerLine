@@ -1,0 +1,54 @@
+import express, { type Express, type NextFunction, type Request, type Response } from "express";
+import { AppError } from "./errors.js";
+import { accountsRouter } from "./routes/accounts.js";
+import { transactionsRouter, transfersRouter } from "./routes/transfers.js";
+
+// createApp() builds the Express app but does NOT start listening.
+// That split lets tests call the API in-memory without opening a real port.
+export function createApp(): Express {
+  const app = express();
+
+  app.use(express.json());
+
+  // JSON has no BigInt type, so money amounts are sent as plain numbers.
+  // Safe because amounts are capped at Number.MAX_SAFE_INTEGER (~₹90 trillion).
+  app.set("json replacer", (_key: string, value: unknown) =>
+    typeof value === "bigint" ? Number(value) : value,
+  );
+
+  // Health check: load balancers and uptime monitors hit this
+  // to decide whether the service is alive.
+  app.get("/health", (_req, res) => {
+    res.json({ status: "ok", uptimeSeconds: Math.round(process.uptime()) });
+  });
+
+  app.use("/accounts", accountsRouter);
+  app.use("/transfers", transfersRouter);
+  app.use("/transactions", transactionsRouter);
+
+  // Unknown URL → 404
+  app.use((req, res) => {
+    res.status(404).json({ error: { code: "not_found", message: `No route ${req.method} ${req.path}` } });
+  });
+
+  // Error handler: turns any thrown error into a consistent JSON response.
+  // Every error looks the same: { error: { code, message, details? } }
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof AppError) {
+      res.status(err.status).json({
+        error: { code: err.code, message: err.message, details: err.details },
+      });
+      return;
+    }
+    // Malformed JSON in the request body
+    if (err instanceof SyntaxError && "body" in err) {
+      res.status(400).json({ error: { code: "invalid_json", message: "Request body is not valid JSON" } });
+      return;
+    }
+    // Anything else is a bug on our side. Log it, but never leak internals to the client.
+    console.error(err);
+    res.status(500).json({ error: { code: "internal_error", message: "Something went wrong" } });
+  });
+
+  return app;
+}
