@@ -1,5 +1,6 @@
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { AppError } from "./errors.js";
+import { bigintReplacer } from "./json.js";
 import { accountsRouter } from "./routes/accounts.js";
 import { transactionsRouter, transfersRouter } from "./routes/transfers.js";
 
@@ -10,11 +11,8 @@ export function createApp(): Express {
 
   app.use(express.json());
 
-  // JSON has no BigInt type, so money amounts are sent as plain numbers.
-  // Safe because amounts are capped at Number.MAX_SAFE_INTEGER (~₹90 trillion).
-  app.set("json replacer", (_key: string, value: unknown) =>
-    typeof value === "bigint" ? Number(value) : value,
-  );
+  // Send BigInt money amounts as plain JSON numbers (see json.ts).
+  app.set("json replacer", bigintReplacer);
 
   // Health check: load balancers and uptime monitors hit this
   // to decide whether the service is alive.

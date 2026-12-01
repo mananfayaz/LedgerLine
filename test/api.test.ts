@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import request from "supertest";
 import { createApp } from "../src/app.js";
@@ -26,7 +27,7 @@ async function balanceOf(id: string): Promise<number> {
 async function fundedAccount(name: string, amount: number) {
   const bank = await newAccount("Bank funding", { allowNegative: true });
   const user = await newAccount(name);
-  await api.post("/transfers").send({ fromAccountId: bank, toAccountId: user, amount });
+  await api.post("/transfers").set("Idempotency-Key", randomUUID()).send({ fromAccountId: bank, toAccountId: user, amount });
   return user;
 }
 
@@ -68,6 +69,7 @@ describe("transfers", () => {
 
     const res = await api
       .post("/transfers")
+      .set("Idempotency-Key", randomUUID())
       .send({ fromAccountId: alice, toAccountId: bob, amount: 25_000, description: "Dinner" });
 
     expect(res.status).toBe(201);
@@ -87,7 +89,7 @@ describe("transfers", () => {
     const alice = await fundedAccount("Alice", 10_000); // ₹100
     const bob = await newAccount("Bob");
 
-    const res = await api.post("/transfers").send({ fromAccountId: alice, toAccountId: bob, amount: 10_001 });
+    const res = await api.post("/transfers").set("Idempotency-Key", randomUUID()).send({ fromAccountId: alice, toAccountId: bob, amount: 10_001 });
 
     expect(res.status).toBe(422);
     expect(res.body.error.code).toBe("insufficient_funds");
@@ -99,7 +101,7 @@ describe("transfers", () => {
     const inr = await fundedAccount("Rupee wallet", 10_000);
     const usd = await newAccount("Dollar wallet", { currency: "USD" });
 
-    const res = await api.post("/transfers").send({ fromAccountId: inr, toAccountId: usd, amount: 100 });
+    const res = await api.post("/transfers").set("Idempotency-Key", randomUUID()).send({ fromAccountId: inr, toAccountId: usd, amount: 100 });
 
     expect(res.status).toBe(422);
     expect(res.body.error.code).toBe("currency_mismatch");
@@ -110,10 +112,10 @@ describe("transfers", () => {
     const bob = await newAccount("Bob");
 
     for (const amount of [0, -500, 10.5, "100"]) {
-      const res = await api.post("/transfers").send({ fromAccountId: alice, toAccountId: bob, amount });
+      const res = await api.post("/transfers").set("Idempotency-Key", randomUUID()).send({ fromAccountId: alice, toAccountId: bob, amount });
       expect(res.status).toBe(400);
     }
-    const same = await api.post("/transfers").send({ fromAccountId: alice, toAccountId: alice, amount: 100 });
+    const same = await api.post("/transfers").set("Idempotency-Key", randomUUID()).send({ fromAccountId: alice, toAccountId: alice, amount: 100 });
     expect(same.status).toBe(422);
     expect(same.body.error.code).toBe("same_account");
   });
@@ -137,7 +139,7 @@ describe("transfers", () => {
 
     const results = await Promise.all(
       Array.from({ length: 20 }, () =>
-        api.post("/transfers").send({ fromAccountId: alice, toAccountId: bob, amount: 10_000 }),
+        api.post("/transfers").set("Idempotency-Key", randomUUID()).send({ fromAccountId: alice, toAccountId: bob, amount: 10_000 }),
       ),
     );
 

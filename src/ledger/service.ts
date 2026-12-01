@@ -2,6 +2,7 @@
 // Routes (the HTTP layer) call these functions; this file never deals with
 // HTTP requests directly, which keeps the money logic easy to read and test.
 
+import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db.js";
 import { AppError, notFound } from "../errors.js";
 
@@ -62,19 +63,25 @@ export async function getAccount(id: string): Promise<Account> {
 // Transfers
 // ---------------------------------------------------------------------------
 
-export async function transfer(input: {
-  fromAccountId: string;
-  toAccountId: string;
-  amount: bigint;
-  description?: string;
-}): Promise<Transaction> {
+// `db` is optional: pass an open database transaction to make the transfer part
+// of a bigger all-or-nothing unit (the idempotency check uses this). Without it,
+// the transfer runs in its own transaction.
+export async function transfer(
+  input: {
+    fromAccountId: string;
+    toAccountId: string;
+    amount: bigint;
+    description?: string;
+  },
+  db?: PoolClient,
+): Promise<Transaction> {
   const { fromAccountId, toAccountId, amount } = input;
 
   if (fromAccountId === toAccountId) {
     throw new AppError(422, "same_account", "Cannot transfer to the same account");
   }
 
-  return withTransaction(async (client) => {
+  const work = async (client: PoolClient): Promise<Transaction> => {
     // STEP 1: Lock both accounts.
     //
     // FOR UPDATE puts a lock on these two rows until our transaction ends.
@@ -141,7 +148,9 @@ export async function transfer(input: {
     }
 
     return { id: tx.id, description: tx.description, createdAt: tx.created_at, entries };
-  });
+  };
+
+  return db ? work(db) : withTransaction(work);
 }
 
 export async function getTransaction(id: string): Promise<Transaction> {
