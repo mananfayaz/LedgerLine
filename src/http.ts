@@ -28,6 +28,17 @@ export function validate<T extends z.ZodType>(schema: T, data: unknown): z.infer
   return result.data;
 }
 
+// Reads the required Idempotency-Key header (see ledger/idempotency.ts).
+// We require it on every request that moves or reserves money, because an
+// accidental double payment is worse than a rejected request.
+export function requireIdempotencyKey(req: Request): string {
+  const key = req.header("Idempotency-Key");
+  if (key === undefined) {
+    throw new AppError(400, "missing_idempotency_key", "The Idempotency-Key header is required");
+  }
+  return validate(z.string().min(1).max(255), key);
+}
+
 // Reusable field rules.
 export const Id = z.uuid();
 export const Currency = z.string().regex(/^[A-Z]{3}$/, "Must be a 3-letter code like INR");

@@ -2,6 +2,7 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import { AppError } from "./errors.js";
 import { bigintReplacer } from "./json.js";
 import { accountsRouter } from "./routes/accounts.js";
+import { holdsRouter } from "./routes/holds.js";
 import { transactionsRouter, transfersRouter } from "./routes/transfers.js";
 
 // createApp() builds the Express app but does NOT start listening.
@@ -23,6 +24,7 @@ export function createApp(): Express {
   app.use("/accounts", accountsRouter);
   app.use("/transfers", transfersRouter);
   app.use("/transactions", transactionsRouter);
+  app.use("/holds", holdsRouter);
 
   // Unknown URL → 404
   app.use((req, res) => {

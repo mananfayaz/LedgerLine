@@ -11,7 +11,8 @@ export interface Account {
   name: string;
   currency: string;
   allowNegative: boolean;
-  balance: bigint; // in the smallest unit: paise for INR, cents for USD
+  balance: bigint; // money actually in the account (sum of entries), in paise/cents
+  availableBalance: bigint; // balance minus pending holds: what can still be spent
   createdAt: Date;
 }
 
@@ -25,6 +26,13 @@ export interface Transaction {
   description: string | null;
   createdAt: Date;
   entries: Entry[];
+}
+
+// The columns we need from a locked account row.
+export interface LockedAccount {
+  id: string;
+  currency: string;
+  allow_negative: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -42,21 +50,112 @@ export async function createAccount(input: {
      RETURNING id, name, currency, allow_negative, created_at`,
     [input.name, input.currency, input.allowNegative],
   );
-  return { ...toAccount(rows[0]), balance: 0n }; // a brand-new account is empty
+  // A brand-new account is empty.
+  return { ...toAccount(rows[0]), balance: 0n, availableBalance: 0n };
 }
 
 export async function getAccount(id: string): Promise<Account> {
   const { rows } = await pool.query(
     `SELECT a.id, a.name, a.currency, a.allow_negative, a.created_at,
-            COALESCE(SUM(e.amount), 0)::BIGINT AS balance
+            (SELECT COALESCE(SUM(amount), 0) FROM entries
+              WHERE account_id = a.id)::BIGINT AS balance,
+            (SELECT COALESCE(SUM(amount), 0) FROM holds
+              WHERE from_account_id = a.id AND status = 'pending')::BIGINT AS held
      FROM accounts a
-     LEFT JOIN entries e ON e.account_id = a.id
-     WHERE a.id = $1
-     GROUP BY a.id`,
+     WHERE a.id = $1`,
     [id],
   );
   if (rows.length === 0) throw notFound("Account", id);
-  return { ...toAccount(rows[0]), balance: rows[0].balance };
+  const { balance, held } = rows[0] as { balance: bigint; held: bigint };
+  return { ...toAccount(rows[0]), balance, availableBalance: balance - held };
+}
+
+// ---------------------------------------------------------------------------
+// Shared safety checks (used by transfers AND holds)
+// ---------------------------------------------------------------------------
+
+// Locks both accounts and checks they can trade with each other.
+//
+// FOR UPDATE puts a lock on these two rows until our transaction ends.
+// If another transfer or hold touching the same account arrives at the same
+// moment, it has to WAIT for us to finish. Without this, two ₹600 transfers
+// from an account holding ₹1000 could both see "₹1000 available" and both succeed.
+//
+// ORDER BY id makes everyone lock accounts in the same order. If one request
+// locked A then B while another locked B then A, each would wait for the
+// other forever (a "deadlock").
+export async function lockAccountPair(
+  client: PoolClient,
+  fromAccountId: string,
+  toAccountId: string,
+): Promise<{ from: LockedAccount; to: LockedAccount }> {
+  if (fromAccountId === toAccountId) {
+    throw new AppError(422, "same_account", "Cannot move money to the same account");
+  }
+
+  const { rows } = await client.query<LockedAccount>(
+    `SELECT id, currency, allow_negative
+     FROM accounts
+     WHERE id = ANY($1::uuid[])
+     ORDER BY id
+     FOR UPDATE`,
+    [[fromAccountId, toAccountId]],
+  );
+  const from = rows.find((a) => a.id === fromAccountId);
+  const to = rows.find((a) => a.id === toAccountId);
+  if (!from) throw notFound("Account", fromAccountId);
+  if (!to) throw notFound("Account", toAccountId);
+
+  if (from.currency !== to.currency) {
+    throw new AppError(
+      422,
+      "currency_mismatch",
+      `Cannot move ${from.currency} to a ${to.currency} account`,
+    );
+  }
+  return { from, to };
+}
+
+// Available balance = money in the account − money reserved by pending holds.
+// Call this only while holding the account's lock, so the answer can't change
+// before we act on it.
+//
+// `ignoreHoldId`: leave one hold out of the sum. Used when capturing a hold:
+// the money that hold reserved is exactly the money it's now allowed to spend.
+export async function availableBalance(
+  client: PoolClient,
+  accountId: string,
+  ignoreHoldId: string | null = null,
+): Promise<bigint> {
+  const { rows } = await client.query(
+    `SELECT
+       (SELECT COALESCE(SUM(amount), 0) FROM entries
+         WHERE account_id = $1)
+     - (SELECT COALESCE(SUM(amount), 0) FROM holds
+         WHERE from_account_id = $1 AND status = 'pending'
+           AND ($2::uuid IS NULL OR id <> $2::uuid))
+     AS available`,
+    [accountId, ignoreHoldId],
+  );
+  return BigInt(rows[0].available);
+}
+
+// Throws "insufficient_funds" unless the account can spend `amount` right now.
+export async function ensureCanSpend(
+  client: PoolClient,
+  account: LockedAccount,
+  amount: bigint,
+  ignoreHoldId: string | null = null,
+): Promise<void> {
+  if (account.allow_negative) return; // system accounts may go below zero
+
+  const available = await availableBalance(client, account.id, ignoreHoldId);
+  if (available < amount) {
+    throw new AppError(422, "insufficient_funds", "Not enough available money in the source account", {
+      available,
+      requested: amount,
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -64,8 +163,11 @@ export async function getAccount(id: string): Promise<Account> {
 // ---------------------------------------------------------------------------
 
 // `db` is optional: pass an open database transaction to make the transfer part
-// of a bigger all-or-nothing unit (the idempotency check uses this). Without it,
-// the transfer runs in its own transaction.
+// of a bigger all-or-nothing unit (idempotency and hold capture use this).
+// Without it, the transfer runs in its own transaction.
+//
+// `fundedByHoldId` is only set when capturing a hold (see holds.ts): that
+// hold's reserved money counts as available for this transfer.
 export async function transfer(
   input: {
     fromAccountId: string;
@@ -74,60 +176,17 @@ export async function transfer(
     description?: string;
   },
   db?: PoolClient,
+  fundedByHoldId: string | null = null,
 ): Promise<Transaction> {
   const { fromAccountId, toAccountId, amount } = input;
 
-  if (fromAccountId === toAccountId) {
-    throw new AppError(422, "same_account", "Cannot transfer to the same account");
-  }
-
   const work = async (client: PoolClient): Promise<Transaction> => {
-    // STEP 1: Lock both accounts.
-    //
-    // FOR UPDATE puts a lock on these two rows until our transaction ends.
-    // If another transfer touching the same account arrives at the same moment,
-    // it has to WAIT for us to finish. Without this, two ₹600 transfers from an
-    // account holding ₹1000 could both see "₹1000 available" and both succeed.
-    //
-    // ORDER BY id makes every transfer lock accounts in the same order. If one
-    // transfer locked A then B while another locked B then A, each would wait
-    // for the other forever (a "deadlock").
-    const { rows: accounts } = await client.query(
-      `SELECT id, currency, allow_negative
-       FROM accounts
-       WHERE id = ANY($1::uuid[])
-       ORDER BY id
-       FOR UPDATE`,
-      [[fromAccountId, toAccountId]],
-    );
-    const from = accounts.find((a) => a.id === fromAccountId);
-    const to = accounts.find((a) => a.id === toAccountId);
-    if (!from) throw notFound("Account", fromAccountId);
-    if (!to) throw notFound("Account", toAccountId);
+    // STEP 1: Lock both accounts and check they're compatible.
+    const { from } = await lockAccountPair(client, fromAccountId, toAccountId);
 
-    // STEP 2: Business rules.
-    if (from.currency !== to.currency) {
-      throw new AppError(
-        422,
-        "currency_mismatch",
-        `Cannot transfer ${from.currency} to a ${to.currency} account`,
-      );
-    }
-
-    if (!from.allow_negative) {
-      // Safe to read the balance now: we hold the lock, so it can't change under us.
-      const { rows } = await client.query(
-        "SELECT COALESCE(SUM(amount), 0)::BIGINT AS balance FROM entries WHERE account_id = $1",
-        [fromAccountId],
-      );
-      const balance: bigint = rows[0].balance;
-      if (balance < amount) {
-        throw new AppError(422, "insufficient_funds", "Not enough money in the source account", {
-          balance,
-          requested: amount,
-        });
-      }
-    }
+    // STEP 2: Check there's enough AVAILABLE money (money reserved by holds
+    // can't be spent twice).
+    await ensureCanSpend(client, from, amount, fundedByHoldId);
 
     // STEP 3: Record it. One transaction, two entries that cancel out.
     const { rows: txRows } = await client.query(
@@ -174,7 +233,7 @@ export async function getTransaction(id: string): Promise<Transaction> {
 }
 
 // Database columns use snake_case; our code uses camelCase.
-function toAccount(row: any): Omit<Account, "balance"> {
+function toAccount(row: any): Omit<Account, "balance" | "availableBalance"> {
   return {
     id: row.id,
     name: row.name,

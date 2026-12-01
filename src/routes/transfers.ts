@@ -1,7 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
-import { AppError } from "../errors.js";
-import { Amount, asyncHandler, Id, validate } from "../http.js";
+import { Amount, asyncHandler, Id, requireIdempotencyKey, validate } from "../http.js";
 import { hashRequest, withIdempotency } from "../ledger/idempotency.js";
 import { getTransaction, transfer } from "../ledger/service.js";
 
@@ -15,25 +14,19 @@ const TransferBody = z.object({
   description: z.string().max(500).optional(),
 });
 
-const IdempotencyKey = z.string().min(1).max(255);
-
 // POST /transfers → move money from one account to another
 //
 // Requires an "Idempotency-Key" header: a unique value (e.g. a UUID) that the
 // client generates once per payment and re-sends on every retry of it.
-// We require it (rather than making it optional) because for money movement,
-// an accidental double payment is worse than a rejected request.
 transfersRouter.post(
   "/",
   asyncHandler(async (req, res) => {
-    const rawKey = req.header("Idempotency-Key");
-    if (rawKey === undefined) {
-      throw new AppError(400, "missing_idempotency_key", "The Idempotency-Key header is required");
-    }
-    const key = validate(IdempotencyKey, rawKey);
+    const key = requireIdempotencyKey(req);
     const body = validate(TransferBody, req.body);
 
-    const result = await withIdempotency(key, hashRequest(body), (client) =>
+    // The fingerprint includes the operation name, so the same key can't be
+    // mixed up between a transfer and a hold that happen to have the same body.
+    const result = await withIdempotency(key, hashRequest({ op: "transfer", ...body }), (client) =>
       transfer({ ...body, amount: BigInt(body.amount) }, client),
     );
 
