@@ -5,6 +5,7 @@ import { accountsRouter } from "./routes/accounts.js";
 import { eventsRouter } from "./routes/events.js";
 import { holdsRouter } from "./routes/holds.js";
 import { transactionsRouter, transfersRouter } from "./routes/transfers.js";
+import { webhookEndpointsRouter } from "./routes/webhook-endpoints.js";
 
 // createApp() builds the Express app but does NOT start listening.
 // That split lets tests call the API in-memory without opening a real port.
@@ -27,6 +28,7 @@ export function createApp(): Express {
   app.use("/transactions", transactionsRouter);
   app.use("/holds", holdsRouter);
   app.use("/events", eventsRouter);
+  app.use("/webhook-endpoints", webhookEndpointsRouter);
 
   // Unknown URL → 404
   app.use((req, res) => {
