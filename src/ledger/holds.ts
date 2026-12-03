@@ -9,7 +9,8 @@
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db.js";
 import { AppError, notFound } from "../errors.js";
-import { ensureCanSpend, lockAccountPair, transfer } from "./service.js";
+import { recordEvent } from "./events.js";
+import { ensureCanSpend, lockAccountPair, moveMoney } from "./service.js";
 
 export type HoldStatus = "pending" | "captured" | "voided";
 
@@ -46,7 +47,9 @@ export async function createHold(
      RETURNING *`,
     [input.fromAccountId, input.toAccountId, input.amount, input.description ?? null],
   );
-  return toHold(rows[0]);
+  const hold = toHold(rows[0]);
+  await recordEvent(client, "hold.created", hold); // same transaction as the hold
+  return hold;
 }
 
 // ---------------------------------------------------------------------------
@@ -73,14 +76,17 @@ export async function captureHold(
 
   // Move the money for real. Passing the hold's id tells the funds check that
   // this hold's reserved money is what's paying for this transfer.
-  const tx = await transfer(
+  // moveMoney (not transfer) so no "transfer.completed" event is sent:
+  // "hold.captured" below describes this payment, and reporting it twice
+  // would make subscribers count it twice.
+  const tx = await moveMoney(
+    client,
     {
       fromAccountId: hold.fromAccountId,
       toAccountId: hold.toAccountId,
       amount,
       description: hold.description ?? undefined,
     },
-    client,
     hold.id,
   );
 
@@ -93,7 +99,9 @@ export async function captureHold(
      RETURNING *`,
     [hold.id, amount, tx.id],
   );
-  return toHold(rows[0]);
+  const captured = toHold(rows[0]);
+  await recordEvent(client, "hold.captured", captured); // includes transactionId
+  return captured;
 }
 
 // ---------------------------------------------------------------------------
@@ -113,7 +121,11 @@ export async function voidHold(holdId: string): Promise<Hold> {
       `UPDATE holds SET status = 'voided', resolved_at = now() WHERE id = $1 RETURNING *`,
       [hold.id],
     );
-    return toHold(rows[0]);
+    const voided = toHold(rows[0]);
+    // Only reached on the FIRST void (a repeat returned early above),
+    // so voiding twice still produces exactly one event.
+    await recordEvent(client, "hold.voided", voided);
+    return voided;
   });
 }
 

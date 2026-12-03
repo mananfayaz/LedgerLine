@@ -2,6 +2,7 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import { AppError } from "./errors.js";
 import { bigintReplacer } from "./json.js";
 import { accountsRouter } from "./routes/accounts.js";
+import { eventsRouter } from "./routes/events.js";
 import { holdsRouter } from "./routes/holds.js";
 import { transactionsRouter, transfersRouter } from "./routes/transfers.js";
 
@@ -25,6 +26,7 @@ export function createApp(): Express {
   app.use("/transfers", transfersRouter);
   app.use("/transactions", transactionsRouter);
   app.use("/holds", holdsRouter);
+  app.use("/events", eventsRouter);
 
   // Unknown URL → 404
   app.use((req, res) => {

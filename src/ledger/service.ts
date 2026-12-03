@@ -5,6 +5,7 @@
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db.js";
 import { AppError, notFound } from "../errors.js";
+import { recordEvent } from "./events.js";
 
 export interface Account {
   id: string;
@@ -162,54 +163,67 @@ export async function ensureCanSpend(
 // Transfers
 // ---------------------------------------------------------------------------
 
+export interface TransferInput {
+  fromAccountId: string;
+  toAccountId: string;
+  amount: bigint;
+  description?: string;
+}
+
+// A transfer requested through the API: moves the money AND announces it
+// with a "transfer.completed" event, both in the same database transaction.
+//
 // `db` is optional: pass an open database transaction to make the transfer part
-// of a bigger all-or-nothing unit (idempotency and hold capture use this).
+// of a bigger all-or-nothing unit (the idempotency check uses this).
 // Without it, the transfer runs in its own transaction.
+export async function transfer(input: TransferInput, db?: PoolClient): Promise<Transaction> {
+  const work = async (client: PoolClient): Promise<Transaction> => {
+    const tx = await moveMoney(client, input);
+    await recordEvent(client, "transfer.completed", tx);
+    return tx;
+  };
+  return db ? work(db) : withTransaction(work);
+}
+
+// Moves the money: locks, checks, writes the ledger entries. Announces nothing:
+// the caller decides which event describes what happened. (A hold capture uses
+// this and announces "hold.captured" instead, so a payment is never reported twice.)
 //
 // `fundedByHoldId` is only set when capturing a hold (see holds.ts): that
 // hold's reserved money counts as available for this transfer.
-export async function transfer(
-  input: {
-    fromAccountId: string;
-    toAccountId: string;
-    amount: bigint;
-    description?: string;
-  },
-  db?: PoolClient,
+export async function moveMoney(
+  client: PoolClient,
+  input: TransferInput,
   fundedByHoldId: string | null = null,
 ): Promise<Transaction> {
   const { fromAccountId, toAccountId, amount } = input;
 
-  const work = async (client: PoolClient): Promise<Transaction> => {
-    // STEP 1: Lock both accounts and check they're compatible.
-    const { from } = await lockAccountPair(client, fromAccountId, toAccountId);
+  // STEP 1: Lock both accounts and check they're compatible.
+  const { from } = await lockAccountPair(client, fromAccountId, toAccountId);
 
-    // STEP 2: Check there's enough AVAILABLE money (money reserved by holds
-    // can't be spent twice).
-    await ensureCanSpend(client, from, amount, fundedByHoldId);
+  // STEP 2: Check there's enough AVAILABLE money (money reserved by holds
+  // can't be spent twice).
+  await ensureCanSpend(client, from, amount, fundedByHoldId);
 
-    // STEP 3: Record it. One transaction, two entries that cancel out.
-    const { rows: txRows } = await client.query(
-      "INSERT INTO transactions (description) VALUES ($1) RETURNING id, description, created_at",
-      [input.description ?? null],
+  // STEP 3: Record it. One transaction, two entries that cancel out.
+  const { rows: txRows } = await client.query(
+    "INSERT INTO transactions (description) VALUES ($1) RETURNING id, description, created_at",
+    [input.description ?? null],
+  );
+  const tx = txRows[0];
+
+  const entries: Entry[] = [
+    { accountId: fromAccountId, amount: -amount }, // money out
+    { accountId: toAccountId, amount: amount }, // money in
+  ];
+  for (const e of entries) {
+    await client.query(
+      "INSERT INTO entries (transaction_id, account_id, amount) VALUES ($1, $2, $3)",
+      [tx.id, e.accountId, e.amount],
     );
-    const tx = txRows[0];
+  }
 
-    const entries: Entry[] = [
-      { accountId: fromAccountId, amount: -amount }, // money out
-      { accountId: toAccountId, amount: amount }, // money in
-    ];
-    for (const e of entries) {
-      await client.query(
-        "INSERT INTO entries (transaction_id, account_id, amount) VALUES ($1, $2, $3)",
-        [tx.id, e.accountId, e.amount],
-      );
-    }
-
-    return { id: tx.id, description: tx.description, createdAt: tx.created_at, entries };
-  };
-
-  return db ? work(db) : withTransaction(work);
+  return { id: tx.id, description: tx.description, createdAt: tx.created_at, entries };
 }
 
 export async function getTransaction(id: string): Promise<Transaction> {
