@@ -5,6 +5,12 @@
 //   void    → status "voided": reservation cancelled, nothing charged
 //
 // A hold can only leave "pending" once. Captured and voided are final.
+//
+// Who may do what:
+//   the PAYER (owns the account the money comes from) creates the hold
+//   the PAYEE (owns the account being paid) captures or voids it
+//   both can look at it
+// The payer can't cancel it: the reserved money is a promise to the payee.
 
 import type { PoolClient } from "pg";
 import { pool, withTransaction } from "../db.js";
@@ -33,11 +39,12 @@ export interface Hold {
 
 export async function createHold(
   input: { fromAccountId: string; toAccountId: string; amount: bigint; description?: string },
+  ownerId: string,
   client: PoolClient,
 ): Promise<Hold> {
   // Same safety checks as a transfer: lock both accounts, same currency,
   // and enough AVAILABLE money (so two holds can't reserve the same rupee).
-  const { from } = await lockAccountPair(client, input.fromAccountId, input.toAccountId);
+  const { from } = await lockAccountPair(client, input.fromAccountId, input.toAccountId, { ownerId });
   await ensureCanSpend(client, from, input.amount);
 
   // Just a row in `holds`. No ledger entries: no money has moved yet.
@@ -48,7 +55,8 @@ export async function createHold(
     [input.fromAccountId, input.toAccountId, input.amount, input.description ?? null],
   );
   const hold = toHold(rows[0]);
-  await recordEvent(client, "hold.created", hold); // same transaction as the hold
+  // same transaction as the hold
+  await recordEvent(client, "hold.created", hold, [hold.fromAccountId, hold.toAccountId]);
   return hold;
 }
 
@@ -59,10 +67,11 @@ export async function createHold(
 export async function captureHold(
   holdId: string,
   requestedAmount: bigint | undefined,
+  ownerId: string,
   client: PoolClient,
 ): Promise<Hold> {
   // Lock the hold so it can't be captured or voided twice at the same time.
-  const hold = await lockHold(client, holdId);
+  const hold = await lockHoldAsPayee(client, holdId, ownerId);
   ensurePending(hold);
 
   // No amount given → capture the full hold. Can be less (petrol pump), never more.
@@ -87,7 +96,7 @@ export async function captureHold(
       amount,
       description: hold.description ?? undefined,
     },
-    hold.id,
+    { holdId: hold.id },
   );
 
   // Mark it final. Any part of the hold that wasn't captured is released
@@ -100,7 +109,8 @@ export async function captureHold(
     [hold.id, amount, tx.id],
   );
   const captured = toHold(rows[0]);
-  await recordEvent(client, "hold.captured", captured); // includes transactionId
+  // includes transactionId
+  await recordEvent(client, "hold.captured", captured, [hold.fromAccountId, hold.toAccountId]);
   return captured;
 }
 
@@ -108,9 +118,9 @@ export async function captureHold(
 // Void: cancel the reservation
 // ---------------------------------------------------------------------------
 
-export async function voidHold(holdId: string): Promise<Hold> {
+export async function voidHold(holdId: string, ownerId: string): Promise<Hold> {
   return withTransaction(async (client) => {
-    const hold = await lockHold(client, holdId);
+    const hold = await lockHoldAsPayee(client, holdId, ownerId);
 
     // Voiding twice is harmless: just return the already-voided hold.
     // That makes void naturally safe to retry, so it needs no idempotency key.
@@ -124,13 +134,13 @@ export async function voidHold(holdId: string): Promise<Hold> {
     const voided = toHold(rows[0]);
     // Only reached on the FIRST void (a repeat returned early above),
     // so voiding twice still produces exactly one event.
-    await recordEvent(client, "hold.voided", voided);
+    await recordEvent(client, "hold.voided", voided, [hold.fromAccountId, hold.toAccountId]);
     return voided;
   });
 }
 
-export async function getHold(holdId: string): Promise<Hold> {
-  const { rows } = await pool.query("SELECT * FROM holds WHERE id = $1", [holdId]);
+export async function getHold(holdId: string, ownerId: string): Promise<Hold> {
+  const { rows } = await pool.query(VISIBLE_HOLD, [holdId, ownerId]);
   if (rows.length === 0) throw notFound("Hold", holdId);
   return toHold(rows[0]);
 }
@@ -139,9 +149,22 @@ export async function getHold(holdId: string): Promise<Hold> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-async function lockHold(client: PoolClient, holdId: string): Promise<Hold> {
-  const { rows } = await client.query("SELECT * FROM holds WHERE id = $1 FOR UPDATE", [holdId]);
+// A hold, but only if the caller ($2) owns one of its two accounts.
+const VISIBLE_HOLD = `
+  SELECT h.*, payee.owner_id AS payee_owner_id
+  FROM holds h
+  JOIN accounts payer ON payer.id = h.from_account_id
+  JOIN accounts payee ON payee.id = h.to_account_id
+  WHERE h.id = $1 AND $2 IN (payer.owner_id, payee.owner_id)`;
+
+async function lockHoldAsPayee(client: PoolClient, holdId: string, ownerId: string): Promise<Hold> {
+  // "OF h" locks only the hold, not the two accounts.
+  const { rows } = await client.query(`${VISIBLE_HOLD} FOR UPDATE OF h`, [holdId, ownerId]);
   if (rows.length === 0) throw notFound("Hold", holdId);
+  if (rows[0].payee_owner_id !== ownerId) {
+    // 403, not 404: the payer can already see this hold, so there's nothing to hide.
+    throw new AppError(403, "not_payee", "Only the owner being paid can capture or void this hold");
+  }
   return toHold(rows[0]);
 }
 

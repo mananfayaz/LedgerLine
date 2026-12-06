@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, it } from "vitest";
+import { createKey } from "../src/auth/keys.js";
 import { pool } from "../src/db.js";
 
 // These tests prove the DATABASE ITSELF enforces the ledger's safety rules,
@@ -6,10 +7,13 @@ import { pool } from "../src/db.js";
 
 afterAll(() => pool.end());
 
+// Every account needs an owner.
+const { owner } = await createKey("Schema test owner", { operator: true });
+
 async function createAccount(name: string, allowNegative = false): Promise<string> {
   const { rows } = await pool.query<{ id: string }>(
-    "INSERT INTO accounts (name, currency, allow_negative) VALUES ($1, 'INR', $2) RETURNING id",
-    [name, allowNegative],
+    "INSERT INTO accounts (owner_id, name, currency, allow_negative) VALUES ($1, $2, 'INR', $3) RETURNING id",
+    [owner.id, name, allowNegative],
   );
   return rows[0]!.id;
 }
@@ -98,8 +102,9 @@ describe("ledger schema", () => {
     const alice = await createAccount("Alice");
 
     await expect(postTransaction([{ accountId: alice, amount: 0n }])).rejects.toThrow();
-    await expect(
-      pool.query("INSERT INTO accounts (name, currency) VALUES ('X', 'rupees')"),
-    ).rejects.toThrow();
+    const insert = (currency: string) =>
+      pool.query("INSERT INTO accounts (owner_id, name, currency) VALUES ($1, 'X', $2)", [owner.id, currency]);
+    await expect(insert("rupees")).rejects.toThrow(/too long/);
+    await expect(insert("inr")).rejects.toThrow(/check constraint/);
   });
 });

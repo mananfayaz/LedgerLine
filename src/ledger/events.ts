@@ -29,36 +29,53 @@ export async function recordEvent(
   client: PoolClient,
   type: EventType,
   data: unknown,
+  accountIds: string[], // the accounts involved: their owners may see this event
 ): Promise<LedgerEvent> {
   const { rows } = await client.query(
     `INSERT INTO events (type, data) VALUES ($1, $2) RETURNING *`,
     // Stored exactly as the API would show it (BigInt amounts → numbers).
     [type, JSON.stringify(toJson(data))],
   );
-  return toEvent(rows[0]);
+  const event = toEvent(rows[0]);
+  // DISTINCT: if both accounts have the same owner, list that owner once.
+  await client.query(
+    `INSERT INTO event_owners (owner_id, sequence)
+     SELECT DISTINCT owner_id, $1::bigint FROM accounts WHERE id = ANY($2::uuid[])`,
+    [event.sequence, accountIds],
+  );
+  return event;
 }
 
-export async function getEvent(id: string): Promise<LedgerEvent> {
-  const { rows } = await pool.query("SELECT * FROM events WHERE id = $1", [id]);
+export async function getEvent(id: string, ownerId: string): Promise<LedgerEvent> {
+  const { rows } = await pool.query(
+    `SELECT e.* FROM events e
+     JOIN event_owners o ON o.sequence = e.sequence
+     WHERE e.id = $1 AND o.owner_id = $2`,
+    [id, ownerId],
+  );
   if (rows.length === 0) throw notFound("Event", id);
   return toEvent(rows[0]);
 }
 
-// Newest first. Pass `before` (a sequence number from a previous page) to get
+// Only the caller's own events, newest first. Pass `before` (a sequence number from a previous page) to get
 // the next, older page. This "cursor" paging stays correct even while new
 // events keep arriving, unlike "page 2 of 10".
 export async function listEvents(opts: {
+  ownerId: string;
   type?: EventType;
   limit: number;
   before?: bigint;
 }): Promise<{ data: LedgerEvent[]; nextBefore: bigint | null }> {
   const { rows } = await pool.query(
-    `SELECT * FROM events
-     WHERE ($1::text IS NULL OR type = $1)
-       AND ($2::bigint IS NULL OR sequence < $2)
-     ORDER BY sequence DESC
+    `SELECT e.*
+     FROM event_owners o
+     JOIN events e ON e.sequence = o.sequence
+     WHERE o.owner_id = $4
+       AND ($1::text IS NULL OR e.type = $1)
+       AND ($2::bigint IS NULL OR o.sequence < $2)
+     ORDER BY o.sequence DESC
      LIMIT $3`,
-    [opts.type ?? null, opts.before ?? null, opts.limit],
+    [opts.type ?? null, opts.before ?? null, opts.limit, opts.ownerId],
   );
   const data = rows.map(toEvent);
   // A full page means there may be more; point at the oldest one we returned.

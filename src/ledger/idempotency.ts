@@ -19,7 +19,10 @@ export function hashRequest(request: unknown): string {
   return createHash("sha256").update(JSON.stringify(request)).digest("hex");
 }
 
+// Keys belong to one owner: two owners using the same key never see each
+// other's saved responses.
 export async function withIdempotency(
+  ownerId: string,
   key: string,
   requestHash: string,
   operation: (client: PoolClient) => Promise<unknown>,
@@ -39,17 +42,17 @@ export async function withIdempotency(
     //
     // response_body starts as an empty placeholder and is filled in at STEP 3.
     const claimed = await client.query(
-      `INSERT INTO idempotency_keys (key, request_hash, response_body)
-       VALUES ($1, $2, '{}')
-       ON CONFLICT (key) DO NOTHING`,
-      [key, requestHash],
+      `INSERT INTO idempotency_keys (owner_id, key, request_hash, response_body)
+       VALUES ($1, $2, $3, '{}')
+       ON CONFLICT (owner_id, key) DO NOTHING`,
+      [ownerId, key, requestHash],
     );
 
     if (claimed.rowCount === 0) {
       // STEP 2 (repeat request): the key was already used.
       const { rows } = await client.query(
-        "SELECT request_hash, response_body FROM idempotency_keys WHERE key = $1",
-        [key],
+        "SELECT request_hash, response_body FROM idempotency_keys WHERE owner_id = $1 AND key = $2",
+        [ownerId, key],
       );
       const saved = rows[0];
       if (saved.request_hash !== requestHash) {
@@ -68,10 +71,10 @@ export async function withIdempotency(
     // If the operation throws (e.g. insufficient funds), the whole transaction,
     // key included, is rolled back. The client may then retry with the same key.
     const body = toJson(await operation(client));
-    await client.query("UPDATE idempotency_keys SET response_body = $2 WHERE key = $1", [
-      key,
-      JSON.stringify(body),
-    ]);
+    await client.query(
+      "UPDATE idempotency_keys SET response_body = $3 WHERE owner_id = $1 AND key = $2",
+      [ownerId, key, JSON.stringify(body)],
+    );
     return { body, replayed: false };
   });
 }

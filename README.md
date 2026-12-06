@@ -104,6 +104,8 @@ A hold is a row in `holds`, not a ledger entry, and only pending holds reduce th
 
 ## API
 
+Every request except `/health` needs an API key: `Authorization: Bearer sk_...`. The key decides who is calling, and callers can only use what belongs to them. A payment is visible to both sides. A hold is created by the payer, and captured or voided by the payee.
+
 | Method | Path | Description | Idempotency-Key |
 |---|---|---|---|
 | `POST` | `/accounts` | Create an account | – |
@@ -116,7 +118,7 @@ A hold is a row in `holds`, not a ledger entry, and only pending holds reduce th
 | `GET` | `/holds/:id` | A hold and its status | – |
 | `GET` | `/health` | Liveness check | – |
 
-Every error has the same shape: `{ "error": { "code", "message", "details"? } }`. Codes include `validation_error` (400), `missing_idempotency_key` (400), `not_found` (404), `hold_not_pending` (409), `insufficient_funds`, `currency_mismatch`, `same_account`, `capture_exceeds_hold` and `idempotency_key_reused` (422).
+Every error has the same shape: `{ "error": { "code", "message", "details"? } }`. Codes include `validation_error` (400), `missing_idempotency_key` (400), `unauthorized` (401), `operator_only` (403), `not_payee` (403), `not_found` (404), `hold_not_pending` (409), `insufficient_funds`, `currency_mismatch`, `same_account`, `capture_exceeds_hold` and `idempotency_key_reused` (422).
 
 ### Example session
 
@@ -182,6 +184,7 @@ npm run db:start
 
 # Terminal 2
 npm run db:migrate   # create the tables
+npm run keys create-operator "Bank"   # make an API key (shown once)
 npm run dev          # API on http://localhost:3000
 npm test             # full test suite (uses a separate test database)
 ```
@@ -191,6 +194,7 @@ npm test             # full test suite (uses a separate test database)
 | `npm run dev` | Start the API with auto-reload |
 | `npm run db:start` | Start a local PostgreSQL (data is kept in `~/.ledgerline/pgdata`) |
 | `npm run db:migrate` | Apply new migrations from `migrations/` |
+| `npm run keys` | Make, list and switch off API keys |
 | `npm test` | Rebuild the test database, then run every test |
 | `npm run typecheck` | TypeScript strict-mode check |
 

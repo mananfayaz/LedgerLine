@@ -1,5 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
+import { callerOf } from "../auth/middleware.js";
+import { AppError } from "../errors.js";
 import { asyncHandler, Currency, Id, validate } from "../http.js";
 import { createAccount, getAccount } from "../ledger/service.js";
 
@@ -18,7 +20,12 @@ accountsRouter.post(
   "/",
   asyncHandler(async (req, res) => {
     const body = validate(CreateAccountBody, req.body);
-    const account = await createAccount(body);
+    const caller = callerOf(req);
+    // Such an account can bring new money into the system, so it's not for everyone.
+    if (body.allowNegative && !caller.isOperator) {
+      throw new AppError(403, "operator_only", "Only operators can create accounts that go below zero");
+    }
+    const account = await createAccount({ ...body, ownerId: caller.id });
     res.status(201).json(account);
   }),
 );
@@ -28,6 +35,6 @@ accountsRouter.get(
   "/:id",
   asyncHandler(async (req, res) => {
     const id = validate(Id, req.params.id);
-    res.json(await getAccount(id));
+    res.json(await getAccount(id, callerOf(req).id));
   }),
 );

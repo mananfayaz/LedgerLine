@@ -1,4 +1,5 @@
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
+import { requireApiKey } from "./auth/middleware.js";
 import { AppError } from "./errors.js";
 import { bigintReplacer } from "./json.js";
 import { accountsRouter } from "./routes/accounts.js";
@@ -12,8 +13,6 @@ import { webhookEndpointsRouter } from "./routes/webhook-endpoints.js";
 export function createApp(): Express {
   const app = express();
 
-  app.use(express.json());
-
   // Send BigInt money amounts as plain JSON numbers (see json.ts).
   app.set("json replacer", bigintReplacer);
 
@@ -22,6 +21,11 @@ export function createApp(): Express {
   app.get("/health", (_req, res) => {
     res.json({ status: "ok", uptimeSeconds: Math.round(process.uptime()) });
   });
+
+  // Everything below this line needs an API key. The key is checked before the
+  // body is read, so strangers can't make us process their data.
+  app.use(requireApiKey);
+  app.use(express.json());
 
   app.use("/accounts", accountsRouter);
   app.use("/transfers", transfersRouter);

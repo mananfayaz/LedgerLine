@@ -1,11 +1,10 @@
 import { afterAll, describe, expect, it } from "vitest";
-import request from "supertest";
-import { createApp } from "../src/app.js";
+import { asNewOwner } from "./as-owner.js";
 import { pool } from "../src/db.js";
 import { EVENT_TYPES } from "../src/ledger/events.js";
 import { webhookUrlProblem } from "../src/webhooks/url.js";
 
-const api = request(createApp());
+const api = await asNewOwner({ operator: true });
 
 afterAll(() => pool.end());
 
@@ -145,8 +144,8 @@ describe("reading and changing", () => {
 describe("the database's own rules", () => {
   const insert = (types: string[]) =>
     pool.query(
-      "INSERT INTO webhook_endpoints (url, event_types, secret) VALUES ('https://a.example', $1, 's')",
-      [types],
+      "INSERT INTO webhook_endpoints (owner_id, url, event_types, secret) VALUES ($2, 'https://a.example', $1, 's')",
+      [types, api.ownerId],
     );
 
   it("accepts every event type the code knows, so the two lists match", async () => {

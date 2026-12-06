@@ -1,4 +1,5 @@
 // Webhook endpoints: the sign-up list for events.
+// Every function takes the caller's ownerId and only touches their own sign-ups.
 
 import { randomBytes } from "node:crypto";
 import { pool } from "../db.js";
@@ -33,33 +34,37 @@ const newSecret = () => `whsec_${randomBytes(32).toString("base64url")}`;
 const withoutRepeats = (types: EventType[]) => [...new Set(types)];
 
 export async function createEndpoint(input: {
+  ownerId: string;
   url: string;
   eventTypes: EventType[];
   description?: string;
 }): Promise<WebhookEndpointWithSecret> {
   const secret = newSecret();
   const { rows } = await pool.query(
-    `INSERT INTO webhook_endpoints (url, event_types, secret, description)
-     VALUES ($1, $2, $3, $4)
+    `INSERT INTO webhook_endpoints (owner_id, url, event_types, secret, description)
+     VALUES ($1, $2, $3, $4, $5)
      RETURNING ${PUBLIC_COLUMNS}`,
-    [input.url, withoutRepeats(input.eventTypes), secret, input.description ?? null],
+    [input.ownerId, input.url, withoutRepeats(input.eventTypes), secret, input.description ?? null],
   );
   return { ...toEndpoint(rows[0]), secret };
 }
 
-export async function getEndpoint(id: string): Promise<WebhookEndpoint> {
+export async function getEndpoint(id: string, ownerId: string): Promise<WebhookEndpoint> {
   const { rows } = await pool.query(
-    `SELECT ${PUBLIC_COLUMNS} FROM webhook_endpoints WHERE id = $1`,
-    [id],
+    `SELECT ${PUBLIC_COLUMNS} FROM webhook_endpoints WHERE id = $1 AND owner_id = $2`,
+    [id, ownerId],
   );
   if (rows.length === 0) throw notFound("Webhook endpoint", id);
   return toEndpoint(rows[0]);
 }
 
 // Newest first. There are only ever a handful, so no paging.
-export async function listEndpoints(): Promise<WebhookEndpoint[]> {
+export async function listEndpoints(ownerId: string): Promise<WebhookEndpoint[]> {
   const { rows } = await pool.query(
-    `SELECT ${PUBLIC_COLUMNS} FROM webhook_endpoints ORDER BY created_at DESC, id`,
+    `SELECT ${PUBLIC_COLUMNS} FROM webhook_endpoints
+     WHERE owner_id = $1
+     ORDER BY created_at DESC, id`,
+    [ownerId],
   );
   return rows.map(toEndpoint);
 }
@@ -69,6 +74,7 @@ export async function listEndpoints(): Promise<WebhookEndpoint[]> {
 // fields at the same time can't undo each other's change.
 export async function updateEndpoint(
   id: string,
+  ownerId: string,
   changes: {
     url?: string;
     eventTypes?: EventType[];
@@ -83,7 +89,7 @@ export async function updateEndpoint(
          description = COALESCE($4, description),
          status      = COALESCE($5, status),
          updated_at  = now()
-     WHERE id = $1
+     WHERE id = $1 AND owner_id = $6
      RETURNING ${PUBLIC_COLUMNS}`,
     [
       id,
@@ -91,6 +97,7 @@ export async function updateEndpoint(
       changes.eventTypes ? withoutRepeats(changes.eventTypes) : null,
       changes.description ?? null,
       changes.status ?? null,
+      ownerId,
     ],
   );
   if (rows.length === 0) throw notFound("Webhook endpoint", id);
@@ -99,13 +106,13 @@ export async function updateEndpoint(
 
 // Replaces the secret, for when the old one may have leaked.
 // The old one stops working at once.
-export async function rotateSecret(id: string): Promise<WebhookEndpointWithSecret> {
+export async function rotateSecret(id: string, ownerId: string): Promise<WebhookEndpointWithSecret> {
   const secret = newSecret();
   const { rows } = await pool.query(
     `UPDATE webhook_endpoints SET secret = $2, updated_at = now()
-     WHERE id = $1
+     WHERE id = $1 AND owner_id = $3
      RETURNING ${PUBLIC_COLUMNS}`,
-    [id, secret],
+    [id, secret, ownerId],
   );
   if (rows.length === 0) throw notFound("Webhook endpoint", id);
   return { ...toEndpoint(rows[0]), secret };

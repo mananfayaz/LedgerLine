@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
+import { callerOf } from "../auth/middleware.js";
 import { config } from "../config.js";
 import { asyncHandler, Id, validate } from "../http.js";
 import { EVENT_TYPES } from "../ledger/events.js";
@@ -49,15 +50,15 @@ webhookEndpointsRouter.post(
   asyncHandler(async (req, res) => {
     const body = validate(CreateBody, req.body);
     res.setHeader("Cache-Control", "no-store"); // contains a secret: don't keep copies
-    res.status(201).json(await createEndpoint(body));
+    res.status(201).json(await createEndpoint({ ...body, ownerId: callerOf(req).id }));
   }),
 );
 
-// GET /webhook-endpoints → everyone signed up
+// GET /webhook-endpoints → all of the caller's sign-ups
 webhookEndpointsRouter.get(
   "/",
-  asyncHandler(async (_req, res) => {
-    res.json({ data: await listEndpoints() });
+  asyncHandler(async (req, res) => {
+    res.json({ data: await listEndpoints(callerOf(req).id) });
   }),
 );
 
@@ -66,7 +67,7 @@ webhookEndpointsRouter.get(
   "/:id",
   asyncHandler(async (req, res) => {
     const id = validate(Id, req.params.id);
-    res.json(await getEndpoint(id));
+    res.json(await getEndpoint(id, callerOf(req).id));
   }),
 );
 
@@ -76,7 +77,7 @@ webhookEndpointsRouter.patch(
   asyncHandler(async (req, res) => {
     const id = validate(Id, req.params.id);
     const body = validate(UpdateBody, req.body);
-    res.json(await updateEndpoint(id, body));
+    res.json(await updateEndpoint(id, callerOf(req).id, body));
   }),
 );
 
@@ -86,6 +87,6 @@ webhookEndpointsRouter.post(
   asyncHandler(async (req, res) => {
     const id = validate(Id, req.params.id);
     res.setHeader("Cache-Control", "no-store");
-    res.json(await rotateSecret(id));
+    res.json(await rotateSecret(id, callerOf(req).id));
   }),
 );

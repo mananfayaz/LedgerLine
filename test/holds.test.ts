@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import request from "supertest";
-import { createApp } from "../src/app.js";
+import { asNewOwner } from "./as-owner.js";
 import { pool } from "../src/db.js";
 
-const api = request(createApp());
+const api = await asNewOwner({ operator: true });
 
 afterAll(() => pool.end());
 

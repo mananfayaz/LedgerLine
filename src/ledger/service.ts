@@ -32,6 +32,7 @@ export interface Transaction {
 // The columns we need from a locked account row.
 export interface LockedAccount {
   id: string;
+  owner_id: string;
   currency: string;
   allow_negative: boolean;
 }
@@ -41,21 +42,24 @@ export interface LockedAccount {
 // ---------------------------------------------------------------------------
 
 export async function createAccount(input: {
+  ownerId: string;
   name: string;
   currency: string;
   allowNegative: boolean;
 }): Promise<Account> {
   const { rows } = await pool.query(
-    `INSERT INTO accounts (name, currency, allow_negative)
-     VALUES ($1, $2, $3)
+    `INSERT INTO accounts (owner_id, name, currency, allow_negative)
+     VALUES ($1, $2, $3, $4)
      RETURNING id, name, currency, allow_negative, created_at`,
-    [input.name, input.currency, input.allowNegative],
+    [input.ownerId, input.name, input.currency, input.allowNegative],
   );
   // A brand-new account is empty.
   return { ...toAccount(rows[0]), balance: 0n, availableBalance: 0n };
 }
 
-export async function getAccount(id: string): Promise<Account> {
+// Someone else's account gets the same "not found" as one that doesn't exist,
+// so nobody can find out which accounts are real.
+export async function getAccount(id: string, ownerId: string): Promise<Account> {
   const { rows } = await pool.query(
     `SELECT a.id, a.name, a.currency, a.allow_negative, a.created_at,
             (SELECT COALESCE(SUM(amount), 0) FROM entries
@@ -63,8 +67,8 @@ export async function getAccount(id: string): Promise<Account> {
             (SELECT COALESCE(SUM(amount), 0) FROM holds
               WHERE from_account_id = a.id AND status = 'pending')::BIGINT AS held
      FROM accounts a
-     WHERE a.id = $1`,
-    [id],
+     WHERE a.id = $1 AND a.owner_id = $2`,
+    [id, ownerId],
   );
   if (rows.length === 0) throw notFound("Account", id);
   const { balance, held } = rows[0] as { balance: bigint; held: bigint };
@@ -75,7 +79,15 @@ export async function getAccount(id: string): Promise<Account> {
 // Shared safety checks (used by transfers AND holds)
 // ---------------------------------------------------------------------------
 
+// What gives a request the right to take money out of an account. Every money
+// movement must name one, so the check can't be forgotten:
+//   ownerId → the caller owns the account
+//   holdId  → the owner already agreed, by creating this hold
+export type Authority = { ownerId: string } | { holdId: string };
+
 // Locks both accounts and checks they can trade with each other.
+//
+// Only the paying side must belong to the caller. Anyone may be paid.
 //
 // FOR UPDATE puts a lock on these two rows until our transaction ends.
 // If another transfer or hold touching the same account arrives at the same
@@ -89,13 +101,14 @@ export async function lockAccountPair(
   client: PoolClient,
   fromAccountId: string,
   toAccountId: string,
+  authority: Authority,
 ): Promise<{ from: LockedAccount; to: LockedAccount }> {
   if (fromAccountId === toAccountId) {
     throw new AppError(422, "same_account", "Cannot move money to the same account");
   }
 
   const { rows } = await client.query<LockedAccount>(
-    `SELECT id, currency, allow_negative
+    `SELECT id, owner_id, currency, allow_negative
      FROM accounts
      WHERE id = ANY($1::uuid[])
      ORDER BY id
@@ -104,7 +117,10 @@ export async function lockAccountPair(
   );
   const from = rows.find((a) => a.id === fromAccountId);
   const to = rows.find((a) => a.id === toAccountId);
-  if (!from) throw notFound("Account", fromAccountId);
+  // Checked before anything else, so errors reveal nothing about other people's accounts.
+  if (!from || ("ownerId" in authority && from.owner_id !== authority.ownerId)) {
+    throw notFound("Account", fromAccountId);
+  }
   if (!to) throw notFound("Account", toAccountId);
 
   if (from.currency !== to.currency) {
@@ -176,10 +192,14 @@ export interface TransferInput {
 // `db` is optional: pass an open database transaction to make the transfer part
 // of a bigger all-or-nothing unit (the idempotency check uses this).
 // Without it, the transfer runs in its own transaction.
-export async function transfer(input: TransferInput, db?: PoolClient): Promise<Transaction> {
+export async function transfer(
+  input: TransferInput,
+  ownerId: string,
+  db?: PoolClient,
+): Promise<Transaction> {
   const work = async (client: PoolClient): Promise<Transaction> => {
-    const tx = await moveMoney(client, input);
-    await recordEvent(client, "transfer.completed", tx);
+    const tx = await moveMoney(client, input, { ownerId });
+    await recordEvent(client, "transfer.completed", tx, [input.fromAccountId, input.toAccountId]);
     return tx;
   };
   return db ? work(db) : withTransaction(work);
@@ -189,21 +209,21 @@ export async function transfer(input: TransferInput, db?: PoolClient): Promise<T
 // the caller decides which event describes what happened. (A hold capture uses
 // this and announces "hold.captured" instead, so a payment is never reported twice.)
 //
-// `fundedByHoldId` is only set when capturing a hold (see holds.ts): that
-// hold's reserved money counts as available for this transfer.
+// When the authority is a hold (capturing it, see holds.ts), that hold's
+// reserved money counts as available for this transfer.
 export async function moveMoney(
   client: PoolClient,
   input: TransferInput,
-  fundedByHoldId: string | null = null,
+  authority: Authority,
 ): Promise<Transaction> {
   const { fromAccountId, toAccountId, amount } = input;
 
   // STEP 1: Lock both accounts and check they're compatible.
-  const { from } = await lockAccountPair(client, fromAccountId, toAccountId);
+  const { from } = await lockAccountPair(client, fromAccountId, toAccountId, authority);
 
   // STEP 2: Check there's enough AVAILABLE money (money reserved by holds
   // can't be spent twice).
-  await ensureCanSpend(client, from, amount, fundedByHoldId);
+  await ensureCanSpend(client, from, amount, "holdId" in authority ? authority.holdId : null);
 
   // STEP 3: Record it. One transaction, two entries that cancel out.
   const { rows: txRows } = await client.query(
@@ -226,10 +246,15 @@ export async function moveMoney(
   return { id: tx.id, description: tx.description, createdAt: tx.created_at, entries };
 }
 
-export async function getTransaction(id: string): Promise<Transaction> {
+// Visible to both sides: anyone who owns an account in it.
+export async function getTransaction(id: string, ownerId: string): Promise<Transaction> {
   const { rows: txRows } = await pool.query(
-    "SELECT id, description, created_at FROM transactions WHERE id = $1",
-    [id],
+    `SELECT t.id, t.description, t.created_at
+     FROM transactions t
+     WHERE t.id = $1
+       AND EXISTS (SELECT 1 FROM entries e JOIN accounts a ON a.id = e.account_id
+                   WHERE e.transaction_id = t.id AND a.owner_id = $2)`,
+    [id, ownerId],
   );
   if (txRows.length === 0) throw notFound("Transaction", id);
 

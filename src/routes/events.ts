@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
+import { callerOf } from "../auth/middleware.js";
 import { asyncHandler, Id, validate } from "../http.js";
 import { EVENT_TYPES, getEvent, listEvents } from "../ledger/events.js";
 
@@ -18,6 +19,7 @@ eventsRouter.get(
   asyncHandler(async (req, res) => {
     const q = validate(ListQuery, req.query);
     const page = await listEvents({
+      ownerId: callerOf(req).id,
       type: q.type,
       limit: q.limit,
       before: q.before === undefined ? undefined : BigInt(q.before),
@@ -31,6 +33,6 @@ eventsRouter.get(
   "/:id",
   asyncHandler(async (req, res) => {
     const id = validate(Id, req.params.id);
-    res.json(await getEvent(id));
+    res.json(await getEvent(id, callerOf(req).id));
   }),
 );

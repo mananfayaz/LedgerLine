@@ -10,6 +10,7 @@
     "start": "node dist/src/server.js",
     "db:start": "tsx scripts/db-start.ts",
     "db:migrate": "tsx scripts/migrate.ts",
+    "keys": "tsx scripts/keys.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

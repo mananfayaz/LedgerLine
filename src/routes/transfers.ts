@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
+import { callerOf } from "../auth/middleware.js";
 import { Amount, asyncHandler, Id, requireIdempotencyKey, validate } from "../http.js";
 import { hashRequest, withIdempotency } from "../ledger/idempotency.js";
 import { getTransaction, transfer } from "../ledger/service.js";
@@ -21,13 +22,14 @@ const TransferBody = z.object({
 transfersRouter.post(
   "/",
   asyncHandler(async (req, res) => {
+    const ownerId = callerOf(req).id;
     const key = requireIdempotencyKey(req);
     const body = validate(TransferBody, req.body);
 
     // The fingerprint includes the operation name, so the same key can't be
     // mixed up between a transfer and a hold that happen to have the same body.
-    const result = await withIdempotency(key, hashRequest({ op: "transfer", ...body }), (client) =>
-      transfer({ ...body, amount: BigInt(body.amount) }, client),
+    const result = await withIdempotency(ownerId, key, hashRequest({ op: "transfer", ...body }), (client) =>
+      transfer({ ...body, amount: BigInt(body.amount) }, ownerId, client),
     );
 
     // Tell the client when it's getting a saved answer, not a fresh payment.
@@ -41,6 +43,6 @@ transactionsRouter.get(
   "/:id",
   asyncHandler(async (req, res) => {
     const id = validate(Id, req.params.id);
-    res.json(await getTransaction(id));
+    res.json(await getTransaction(id, callerOf(req).id));
   }),
 );

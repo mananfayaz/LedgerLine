@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import request from "supertest";
-import { createApp } from "../src/app.js";
+import { asNewOwner } from "./as-owner.js";
 import { pool, withTransaction } from "../src/db.js";
 import { recordEvent } from "../src/ledger/events.js";
 
-const api = request(createApp());
+const api = await asNewOwner({ operator: true });
 
 afterAll(() => pool.end());
 
@@ -79,7 +79,7 @@ describe("events (outbox)", () => {
     const marker = randomUUID();
     await expect(
       withTransaction(async (client) => {
-        await recordEvent(client, "transfer.completed", { id: marker });
+        await recordEvent(client, "transfer.completed", { id: marker }, []);
         throw new Error("something failed after the event was recorded");
       }),
     ).rejects.toThrow(/something failed/);

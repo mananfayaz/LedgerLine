@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
+import { callerOf } from "../auth/middleware.js";
 import { Amount, asyncHandler, Id, requireIdempotencyKey, validate } from "../http.js";
 import { captureHold, createHold, getHold, voidHold } from "../ledger/holds.js";
 import { hashRequest, withIdempotency } from "../ledger/idempotency.js";
@@ -22,11 +23,12 @@ const CaptureBody = z.object({
 holdsRouter.post(
   "/",
   asyncHandler(async (req, res) => {
+    const ownerId = callerOf(req).id;
     const key = requireIdempotencyKey(req);
     const body = validate(CreateHoldBody, req.body);
 
-    const result = await withIdempotency(key, hashRequest({ op: "create_hold", ...body }), (client) =>
-      createHold({ ...body, amount: BigInt(body.amount) }, client),
+    const result = await withIdempotency(ownerId, key, hashRequest({ op: "create_hold", ...body }), (client) =>
+      createHold({ ...body, amount: BigInt(body.amount) }, ownerId, client),
     );
 
     if (result.replayed) res.setHeader("Idempotent-Replayed", "true");
@@ -38,15 +40,22 @@ holdsRouter.post(
 holdsRouter.post(
   "/:id/capture",
   asyncHandler(async (req, res) => {
+    const ownerId = callerOf(req).id;
     const key = requireIdempotencyKey(req);
     const holdId = validate(Id, req.params.id);
     const body = validate(CaptureBody, req.body ?? {});
 
     const result = await withIdempotency(
+      ownerId,
       key,
       hashRequest({ op: "capture_hold", holdId, ...body }),
       (client) =>
-        captureHold(holdId, body.amount === undefined ? undefined : BigInt(body.amount), client),
+        captureHold(
+          holdId,
+          body.amount === undefined ? undefined : BigInt(body.amount),
+          ownerId,
+          client,
+        ),
     );
 
     if (result.replayed) res.setHeader("Idempotent-Replayed", "true");
@@ -60,7 +69,7 @@ holdsRouter.post(
   "/:id/void",
   asyncHandler(async (req, res) => {
     const holdId = validate(Id, req.params.id);
-    res.json(await voidHold(holdId));
+    res.json(await voidHold(holdId, callerOf(req).id));
   }),
 );
 
@@ -69,6 +78,6 @@ holdsRouter.get(
   "/:id",
   asyncHandler(async (req, res) => {
     const holdId = validate(Id, req.params.id);
-    res.json(await getHold(holdId));
+    res.json(await getHold(holdId, callerOf(req).id));
   }),
 );
