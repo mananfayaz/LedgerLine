@@ -4,16 +4,19 @@
 
 A **double-entry ledger and payments API** built with TypeScript, Node.js, Express and PostgreSQL.
 
-It handles the parts of moving money that are easy to get wrong: keeping every transaction balanced, never spending the same rupee twice under concurrent load, making retries safe, and reserving funds before charging them (card-style authorize and capture).
+It handles the parts of moving money that are easy to get wrong: keeping every transaction balanced, never spending the same rupee twice under concurrent load, making retries safe, reserving funds before charging them (card-style authorize and capture), keeping each client's data separate, and telling other systems what happened through signed webhooks that are never lost.
 
 **Highlights**
 
 - **Double-entry ledger.** Every transaction is a set of entries that sum to zero. Balances are derived from entries, never stored or edited.
-- **Rules enforced by the database.** PostgreSQL itself rejects unbalanced transactions and any attempt to edit or delete an entry.
+- **Rules enforced by the database.** PostgreSQL itself rejects unbalanced transactions and any attempt to edit or delete an entry or an event.
 - **Concurrency-safe transfers.** Ordered row-level locks (`SELECT ... FOR UPDATE`) prevent overdrafts and deadlocks.
 - **Idempotency keys.** A retried payment returns the original result instead of paying twice, even when duplicates arrive at the same moment.
 - **Holds (authorize / capture / void).** Reserve funds now, charge all or part later, or release them. Balance and available balance are tracked separately.
-- **27 integration tests against a real PostgreSQL.** The concurrency tests were checked by deliberately breaking the safeguards and confirming the tests fail.
+- **API keys and per-client access control.** Keys are stored only as hashes. Each client can see and use only its own accounts, holds, events and webhooks.
+- **Transactional outbox.** Every money movement records an event, and the webhook jobs for it, in the same database transaction. No event is lost, and none is sent for a payment that was rolled back.
+- **Signed webhooks with retries.** A separate worker delivers events signed with HMAC-SHA256, shares work safely between several workers (`FOR UPDATE SKIP LOCKED`), retries failures with exponential backoff and jitter, and blocks deliveries to private network addresses (SSRF).
+- **155 integration tests against a real PostgreSQL.** The safeguards were checked by deliberately breaking them more than 70 times and confirming that the tests fail.
 
 ---
 
@@ -21,33 +24,48 @@ It handles the parts of moving money that are easy to get wrong: keeping every t
 
 ```mermaid
 flowchart LR
-    Client -->|HTTP + JSON| Routes
+    Client -->|HTTP + JSON + API key| Auth
     subgraph API["Express API"]
-        Routes["Routes<br/>validate input (Zod)"] --> Idem["Idempotency<br/>claim key, replay result"]
-        Idem --> Service["Ledger service<br/>lock accounts, check funds"]
+        Auth["API key check<br/>who is calling?"] --> Routes["Routes<br/>validate input (Zod)"]
+        Routes --> Idem["Idempotency<br/>claim key, replay result"]
+        Idem --> Service["Ledger service<br/>check ownership, lock accounts, check funds"]
     end
-    Service -->|one DB transaction| DB[("PostgreSQL<br/>triggers + constraints")]
+    Service -->|"one DB transaction:<br/>entries + event + webhook jobs"| DB[("PostgreSQL<br/>triggers + constraints")]
+    DB -->|claim due jobs| Worker["Webhook worker"]
+    Worker -->|signed POST| Shops["Subscribers' URLs"]
 ```
 
-A request passes through three layers:
+A request passes through four layers:
 
-1. **Routes** check the input: valid IDs, positive whole-number amounts, an `Idempotency-Key` header for anything that moves or reserves money.
-2. **Idempotency** claims the key. If the key was seen before, it returns the saved response and skips the work.
-3. **The ledger service** locks the accounts involved, checks the available balance and writes the entries.
+1. **The API key check** finds out which client is calling. A missing, unknown or revoked key gets a `401`.
+2. **Routes** check the input: valid IDs, positive whole-number amounts, an `Idempotency-Key` header for anything that moves or reserves money.
+3. **Idempotency** claims the key for this client. If the key was seen before, it returns the saved response and skips the work.
+4. **The ledger service** checks that the caller owns the paying account, locks the accounts involved, checks the available balance and writes the entries. It also records an event, and a delivery job for every webhook subscription that should hear about it.
 
-All three run inside **one database transaction**, so a request is either fully applied or not applied at all.
+Steps 3 and 4 run inside **one database transaction**, so a request is either fully applied or not applied at all.
+
+The **webhook worker** is a separate process. It picks up due delivery jobs, signs and sends them, and records the result.
 
 ### Data model
 
+The ledger:
+
 ```mermaid
 erDiagram
+    owners ||--o{ accounts : "owns"
     accounts ||--o{ entries : "has"
     transactions ||--|{ entries : "groups"
     accounts ||--o{ holds : "reserves from"
     holds |o--o| transactions : "captured as"
 
+    owners {
+        uuid id PK
+        text name
+        bool is_operator "may create system accounts"
+    }
     accounts {
         uuid id PK
+        uuid owner_id FK
         text name
         char currency "e.g. INR"
         bool allow_negative "system accounts only"
@@ -65,14 +83,56 @@ erDiagram
     holds {
         uuid id PK
         uuid from_account_id FK
+        uuid to_account_id FK
         bigint amount
         text status "pending | captured | voided"
         bigint captured_amount
     }
-    idempotency_keys {
-        text key PK
-        text request_hash
-        jsonb response_body
+```
+
+Access, events and webhooks:
+
+```mermaid
+erDiagram
+    owners ||--o{ api_keys : "has"
+    owners ||--o{ webhook_endpoints : "subscribes with"
+    events ||--|{ event_owners : "visible to"
+    events ||--o{ deliveries : "sent as"
+    webhook_endpoints ||--o{ deliveries : "receives"
+    deliveries ||--o{ delivery_attempts : "logged as"
+
+    api_keys {
+        uuid owner_id FK
+        text key_hash "SHA-256, never the key itself"
+        timestamptz revoked_at
+    }
+    events {
+        uuid id PK
+        bigint sequence "for ordering and paging"
+        text type "e.g. hold.captured"
+        jsonb data "snapshot at that moment"
+    }
+    event_owners {
+        uuid owner_id FK
+        bigint sequence FK
+    }
+    webhook_endpoints {
+        uuid id PK
+        uuid owner_id FK
+        text url
+        text_array event_types
+        text status "enabled | disabled"
+    }
+    deliveries {
+        uuid id PK
+        text status "pending | delivered | dead"
+        int attempts
+        timestamptz next_attempt_at
+    }
+    delivery_attempts {
+        int attempt
+        int response_status
+        text error
     }
 ```
 
@@ -89,40 +149,70 @@ available balance = balance − pending holds
 ₹500.00 is stored as `50000` paise in a `BIGINT` and handled as a JavaScript `BigInt`. Floating-point numbers cannot represent most decimal amounts exactly (`0.1 + 0.2 !== 0.3`), so they are never used for money.
 
 **2. The database enforces the ledger's invariants.**
-A deferred constraint trigger checks at `COMMIT` that each transaction's entries sum to zero. A second trigger blocks every `UPDATE` and `DELETE` on entries. Mistakes are corrected with a new reversing transaction, which keeps a complete audit trail. Because the database enforces these rules, a bug in the application cannot break them.
+A deferred constraint trigger checks at `COMMIT` that each transaction's entries sum to zero. Other triggers block every `UPDATE` and `DELETE` on entries and events. Mistakes are corrected with a new reversing transaction, which keeps a complete audit trail. Because the database enforces these rules, a bug in the application cannot break them.
 
 **3. Accounts are locked in a fixed order.**
 A transfer locks both accounts with `SELECT ... FOR UPDATE` before checking the balance, so two concurrent transfers cannot both spend the same funds. Locks are always taken in ID order, so two transfers between the same pair of accounts in opposite directions cannot deadlock.
 
 **4. Idempotency is settled by a unique key, inside the same transaction.**
-The key is claimed with `INSERT ... ON CONFLICT DO NOTHING`. A concurrent duplicate waits on the unique index, then replays the first request's saved response. The key, the money movement and the saved response commit together. A failed request rolls back its key so the client can retry, and reusing a key for a different request is rejected. The more common "check whether the key exists, then insert it" approach fails under concurrency; the tests demonstrate this.
+The key is claimed with `INSERT ... ON CONFLICT DO NOTHING`. A concurrent duplicate waits on the unique index, then replays the first request's saved response. The key, the money movement and the saved response commit together. A failed request rolls back its key so the client can retry, and reusing a key for a different request is rejected. Keys are unique per client, so one client can never be shown another's saved response. The more common "check whether the key exists, then insert it" approach fails under concurrency; the tests demonstrate this.
 
 **5. A hold reserves money without moving it.**
 A hold is a row in `holds`, not a ledger entry, and only pending holds reduce the available balance. Capturing a hold creates a normal transfer and may charge less than was held (for example, a fuel pump holds ₹2,000 and charges ₹1,500). When a hold is captured, its own reservation counts as available for that transfer, so it can always pay for itself.
+
+**6. The API key decides who is calling; every query checks ownership.**
+The caller's identity comes only from the key, never from the request body. Every read and write is filtered by owner, and something that belongs to another client gets the same `404` as something that does not exist, so IDs cannot be probed. Money can only leave an account its owner controls, but any account can be paid. The payer creates a hold and the payee captures or voids it, so a customer cannot cancel money already promised to a merchant. Only operators may create accounts that can go below zero, because such an account can bring new money into the system.
+
+**7. Events use the transactional outbox pattern.**
+Sending an HTTP request inside a money transaction would be unsafe: the transaction could still roll back after the message was sent, or the server could crash after committing but before sending. Instead, the event and one delivery job per subscriber are written in the same transaction as the money movement, and a separate worker sends them later. Each event also records which clients may see it: both sides of a payment.
+
+**8. Workers claim jobs without holding locks while sending.**
+A worker claims due jobs with `FOR UPDATE SKIP LOCKED`, so several workers can share the queue without waiting on each other, and moves each job's `next_attempt_at` a minute ahead instead of keeping a database lock open during slow HTTP calls. If a worker crashes, the minute runs out and another worker picks the job up. Each claim increments an attempt number, and results are only recorded if the attempt number still matches, so a worker that was too slow cannot overwrite a newer result.
+
+**9. Webhooks are signed and delivered at least once.**
+Each message carries `Ledgerline-Signature: t=<unix time>,v1=<HMAC-SHA256 of "time.body">`. Receivers verify it with the subscription's secret, compare in constant time, and reject old timestamps to stop replays. Because a message can arrive twice (for example, if the receiver's `200` response is lost), every message carries a stable event ID that receivers use to ignore duplicates.
+
+**10. Subscriber URLs are treated as untrusted (SSRF protection).**
+Subscribers choose the URL, and our server calls it. URLs must use `https` and may not point to private, loopback, link-local or cloud-metadata addresses. This is checked when subscribing, and again when sending, against the exact IP address being connected to, so a public-looking name that resolves to a private address is blocked too. Redirects are not followed, each request has a 10-second limit, and response bodies are never read.
+
+**11. Failed deliveries are retried with backoff, then marked dead.**
+A failed delivery is tried again after about 1 minute, 5 minutes, 30 minutes, 2 hours, 6 hours and 12 hours, with ±20% jitter so that a recovering receiver is not hit by every retry at once. After the 7th try (about 21 hours) it is marked dead and can be resent by hand. Every try is logged.
 
 ---
 
 ## API
 
-Every request except `/health` needs an API key: `Authorization: Bearer sk_...`. The key decides who is calling, and callers can only use what belongs to them. A payment is visible to both sides. A hold is created by the payer, and captured or voided by the payee.
+Every request except `/health` needs an API key: `Authorization: Bearer sk_...`. Callers can only use what belongs to them.
 
 | Method | Path | Description | Idempotency-Key |
 |---|---|---|---|
 | `POST` | `/accounts` | Create an account | – |
 | `GET` | `/accounts/:id` | Account with `balance` and `availableBalance` | – |
-| `POST` | `/transfers` | Move money between two accounts | **required** |
-| `GET` | `/transactions/:id` | A transaction and its entries | – |
-| `POST` | `/holds` | Reserve funds | **required** |
-| `POST` | `/holds/:id/capture` | Charge a hold, fully or partly (`{"amount": ...}`) | **required** |
-| `POST` | `/holds/:id/void` | Release a hold (safe to repeat) | – |
-| `GET` | `/holds/:id` | A hold and its status | – |
-| `GET` | `/health` | Liveness check | – |
+| `POST` | `/transfers` | Move money from one of your accounts to any account | **required** |
+| `GET` | `/transactions/:id` | A transaction and its entries (visible to both sides) | – |
+| `POST` | `/holds` | Reserve funds from one of your accounts | **required** |
+| `POST` | `/holds/:id/capture` | Charge a hold, fully or partly (payee only) | **required** |
+| `POST` | `/holds/:id/void` | Release a hold (payee only, safe to repeat) | – |
+| `GET` | `/holds/:id` | A hold and its status (visible to both sides) | – |
+| `GET` | `/events` | Your events, newest first (`?type=`, `?limit=`, `?before=` cursor) | – |
+| `GET` | `/events/:id` | One event | – |
+| `POST` | `/webhook-endpoints` | Subscribe a URL to event types; returns the signing secret once | – |
+| `GET` | `/webhook-endpoints` | Your subscriptions | – |
+| `GET` | `/webhook-endpoints/:id` | One subscription | – |
+| `PATCH` | `/webhook-endpoints/:id` | Change the URL, event types or description, or disable it | – |
+| `POST` | `/webhook-endpoints/:id/rotate-secret` | Replace the signing secret | – |
+| `GET` | `/webhook-endpoints/:id/deliveries` | What was sent there, newest first (`?status=dead`) | – |
+| `GET` | `/deliveries/:id` | One delivery, with every attempt | – |
+| `POST` | `/deliveries/:id/resend` | One more try for a dead delivery | – |
+| `GET` | `/health` | Liveness check (no key needed) | – |
 
-Every error has the same shape: `{ "error": { "code", "message", "details"? } }`. Codes include `validation_error` (400), `missing_idempotency_key` (400), `unauthorized` (401), `operator_only` (403), `not_payee` (403), `not_found` (404), `hold_not_pending` (409), `insufficient_funds`, `currency_mismatch`, `same_account`, `capture_exceeds_hold` and `idempotency_key_reused` (422).
+Event types: `transfer.completed`, `hold.created`, `hold.captured`, `hold.voided`.
+
+Every error has the same shape: `{ "error": { "code", "message", "details"? } }`. Codes include `validation_error`, `invalid_json` and `missing_idempotency_key` (400), `unauthorized` (401), `operator_only` and `not_payee` (403), `not_found` (404), `hold_not_pending` and `delivery_not_dead` (409), and `insufficient_funds`, `currency_mismatch`, `same_account`, `capture_exceeds_hold` and `idempotency_key_reused` (422).
 
 ### Example session
 
-These are real responses from the running API (IDs shortened).
+These are real responses from the running API (IDs shortened). Every request also sends an `Authorization` header, left out below. The hold is captured with the merchant's key.
 
 **Transfer ₹250 from Alice to a merchant:**
 
@@ -170,6 +260,22 @@ GET  /accounts/d250…       →  200  { "balance": 325000, "availableBalance": 
 }
 ```
 
+**The webhook the merchant then receives** (IDs and signature shortened, time made up):
+
+```http
+POST https://merchant.example.com/hooks
+Content-Type: application/json
+Ledgerline-Event-Id: 279b…
+Ledgerline-Signature: t=1796000000,v1=5f8a…
+
+{
+  "id": "279b…",
+  "type": "hold.captured",
+  "createdAt": "…",
+  "data": { "id": "37ca…", "status": "captured", "amount": 200000, "capturedAmount": 150000, "transactionId": "b9ae…", ... }
+}
+```
+
 ---
 
 ## Running locally
@@ -183,26 +289,37 @@ npm install
 npm run db:start
 
 # Terminal 2
-npm run db:migrate   # create the tables
-npm run keys create-operator "Bank"   # make an API key (shown once)
-npm run dev          # API on http://localhost:3000
-npm test             # full test suite (uses a separate test database)
+npm run db:migrate                   # create the tables
+npm run keys create-operator "Bank"  # make an API key (shown once)
+npm run dev                          # API on http://localhost:3000
+
+# Terminal 3: send webhooks
+npm run worker
+
+# Any terminal
+npm test                             # full test suite (uses a separate test database)
 ```
+
+To watch webhooks arrive, subscribe with the URL `http://localhost:4000/hooks` and start a pretend receiver with the secret you get back: `npm run receiver <secret>`. It checks each signature and ignores repeated events.
 
 | Script | What it does |
 |---|---|
 | `npm run dev` | Start the API with auto-reload |
+| `npm run worker` | Start a webhook worker (several can run at once) |
 | `npm run db:start` | Start a local PostgreSQL (data is kept in `~/.ledgerline/pgdata`) |
 | `npm run db:migrate` | Apply new migrations from `migrations/` |
-| `npm run keys` | Make, list and switch off API keys |
+| `npm run keys` | Make (`create`, `create-operator`), `list` and `revoke` API keys |
+| `npm run receiver` | A pretend webhook receiver on port 4000, for trying things out |
 | `npm test` | Rebuild the test database, then run every test |
 | `npm run typecheck` | TypeScript strict-mode check |
+
+Local URLs such as `http://localhost` are accepted for webhooks only when `NODE_ENV` is not `production`. A deployment must set `NODE_ENV=production`.
 
 ---
 
 ## Testing
 
-The tests run against a real PostgreSQL database, not mocks, because most of the guarantees above live in the database: triggers, constraints and row locks.
+The tests run against a real PostgreSQL database, not mocks, because most of the guarantees above live in the database: triggers, constraints, row locks and `SKIP LOCKED`.
 
 | Area | What the tests prove |
 |---|---|
@@ -211,13 +328,18 @@ The tests run against a real PostgreSQL database, not mocks, because most of the
 | Concurrency | 20 simultaneous ₹100 transfers from ₹500: exactly 5 succeed and the balance ends at 0 |
 | Idempotency | Retries replay the result; 10 simultaneous duplicates produce exactly one payment |
 | Holds | Held money can't be spent; partial capture releases the rest; captured and voided holds are final |
+| Access control | Every route needs a valid key; another client's accounts, holds, transactions, events, subscriptions and deliveries are invisible and untouchable, even to operators |
+| Events | Recorded once per change, rolled back with failed requests, visible to both sides only, never editable |
+| Webhook subscriptions | Secrets are shown only once; unsafe URLs (private IPs, hex and IPv6 tricks, cloud metadata) are refused |
+| Delivery | Signatures verify; only matching, enabled subscriptions of involved clients get jobs; 8 concurrent workers deliver 20 events exactly once; a crashed worker's job is taken over; slow, silent, redirecting and endless responses are handled |
+| Retries | Backoff schedule and jitter; a recovering receiver gets the message; dead after 7 tries; manual resend |
 
-**The tests were checked by breaking the code.** Each concurrency test was run against a deliberately broken version of the code, and each one failed as it should:
+**The tests were checked by breaking the code.** More than 70 times, a safeguard was deliberately removed or weakened (a lock, an ownership filter, the signature, the retry schedule, the SSRF check and so on) to confirm that a test fails. When a break went unnoticed, it led to a new test or to removing code that turned out to do nothing. Two examples:
 
-- **Without the row lock,** 12–13 of the 20 transfers succeeded and the balance went to −₹700.
+- **Without the row lock,** 12–13 of the 20 concurrent transfers succeeded and the balance went to −₹700 or −₹800.
 - **With a naive check-then-insert idempotency check,** several of the 10 simultaneous duplicate requests failed with server errors (500) instead of all receiving the same result.
 
-This also exposed a subtle test problem. Database connections are opened lazily, which made the "concurrent" requests run one after another, so the original concurrency test passed even with the lock removed. The tests now open every connection first.
+This also exposed a subtle test problem. Database connections are opened lazily, which made the "concurrent" requests run one after another, so the original concurrency test passed even with the lock removed. The concurrency tests now open every connection first.
 
 CI runs the typecheck and full test suite against PostgreSQL 18 on every push.
 
@@ -226,24 +348,45 @@ CI runs the typecheck and full test suite against PostgreSQL 18 on every push.
 ## Project structure
 
 ```
-migrations/            SQL migrations, applied in order
-  001_ledger_schema.sql   accounts, transactions, entries, balance + immutability triggers
+migrations/                SQL migrations, applied in order
+  001_ledger_schema.sql       accounts, transactions, entries, balance + immutability triggers
   002_idempotency_keys.sql
   003_holds.sql
+  004_events.sql              the outbox
+  005_webhook_endpoints.sql
+  006_owners_and_api_keys.sql
+  007_deliveries.sql
+  008_delivery_retries.sql
 src/
-  app.ts               Express app, routes, error handler
+  app.ts                   Express app, routes, error handler
+  worker.ts                the webhook worker process
+  auth/                    API keys and the key check
   ledger/
-    service.ts         accounts, transfers, locking, available-balance checks
-    holds.ts           create / capture / void
-    idempotency.ts     withIdempotency() wrapper
-  routes/              HTTP layer: validation and responses
-scripts/               local Postgres and migration runner
-test/                  integration tests (Vitest + Supertest)
+    service.ts             accounts, transfers, ownership, locking, available-balance checks
+    holds.ts               create / capture / void
+    idempotency.ts         withIdempotency() wrapper
+    events.ts              recording and listing events
+  webhooks/
+    endpoints.ts           subscriptions and secrets
+    deliveries.ts          the delivery queue, retries and resending
+    send.ts                safe HTTP sending
+    signature.ts           signing and verifying
+    url.ts                 URL safety rules
+  routes/                  HTTP layer: validation and responses
+scripts/                   local Postgres, migrations, API keys, pretend receiver
+test/                      integration tests (Vitest + Supertest)
 ```
+
+## Known limitations
+
+- **Holds never expire.** If the payee never captures or voids a hold, the money stays reserved.
+- **Webhook secrets are stored unencrypted.** Signing needs the original secret, so it cannot be hashed like an API key. Encrypting it at rest is the next step.
+- **No rate limiting.** One client could send requests as fast as it likes.
+- **The delivery list is not paged.** It returns at most 100 deliveries.
+- **No ordering guarantee for webhooks.** Retries mean a later event can arrive before an earlier one. Receivers that need the order can compare `createdAt`, or fetch the event from `GET /events/:id` for its `sequence` number.
 
 ## Roadmap
 
-- Webhooks: signed event notifications with retries
 - Reconciliation: match the ledger against a bank statement file
 - OpenAPI documentation
 - Load testing with k6
