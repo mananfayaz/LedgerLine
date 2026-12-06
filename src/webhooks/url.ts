@@ -6,7 +6,7 @@
 // called SSRF (server-side request forgery).
 //
 // This checks the URL as written. A normal-looking name can still POINT to a
-// private address, so step 7c must also check the real address when sending.
+// private address, so send.ts checks the real address too.
 
 import { BlockList, isIP } from "node:net";
 
@@ -41,6 +41,14 @@ export function isPrivateAddress(ip: string): boolean {
   return privateAddresses.check(ip, isIP(ip) === 6 ? "ipv6" : "ipv4");
 }
 
+// The host without the [ ] around IPv6 and without dots at the end ("localhost.").
+export const hostOf = (url: URL) =>
+  url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+
+// Is this name just another way to say "this machine"?
+export const isLocalName = (host: string) =>
+  host === "localhost" || host.endsWith(".localhost") || host === "127.0.0.1" || host === "::1";
+
 // Returns what is wrong with the URL, or null if it is fine.
 // `allowLocal` is for development only: it lets you test against your own machine.
 export function webhookUrlProblem(text: string, allowLocal: boolean): string | null {
@@ -55,10 +63,8 @@ export function webhookUrlProblem(text: string, allowLocal: boolean): string | n
   if (url.hash) return "Must not contain a # part";
 
   // URL() already tidies odd spellings: https://0x7f.1 becomes 127.0.0.1.
-  // We still remove the [ ] around IPv6 and any dots at the end ("localhost.").
-  const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-  const isThisMachine =
-    host === "localhost" || host.endsWith(".localhost") || host === "127.0.0.1" || host === "::1";
+  const host = hostOf(url);
+  const isThisMachine = isLocalName(host);
 
   if (allowLocal && isThisMachine && (url.protocol === "http:" || url.protocol === "https:")) {
     return null;

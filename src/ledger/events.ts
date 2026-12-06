@@ -8,6 +8,7 @@ import type { PoolClient } from "pg";
 import { pool } from "../db.js";
 import { notFound } from "../errors.js";
 import { toJson } from "../json.js";
+import { queueDeliveries } from "../webhooks/deliveries.js";
 
 export const EVENT_TYPES = [
   "transfer.completed",
@@ -43,6 +44,7 @@ export async function recordEvent(
      SELECT DISTINCT owner_id, $1::bigint FROM accounts WHERE id = ANY($2::uuid[])`,
     [event.sequence, accountIds],
   );
+  await queueDeliveries(client, event); // list the messages to send, all in one transaction
   return event;
 }
 
