@@ -18,7 +18,11 @@ while (!stopping.signal.aborted) {
   try {
     handled = await runOnce({
       onResult: (job, result) =>
-        console.log(`${result.error === null ? "delivered" : "FAILED"} event ${job.eventId} → ${job.url}${result.error ? ` (${result.error})` : ""}`),
+        console.log(
+          result.error === null
+            ? `delivered event ${job.eventId} → ${job.url}`
+            : `FAILED try ${job.attempt} of event ${job.eventId} → ${job.url} (${result.error})`,
+        ),
     });
   } catch (err) {
     // E.g. the database is restarting. Jobs stay on the list, so just try again.

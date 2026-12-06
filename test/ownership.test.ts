@@ -99,6 +99,9 @@ describe("API keys", () => {
       app.get(`/webhook-endpoints/${id}`),
       app.patch(`/webhook-endpoints/${id}`).send({}),
       app.post(`/webhook-endpoints/${id}/rotate-secret`),
+      app.get(`/webhook-endpoints/${id}/deliveries`),
+      app.get(`/deliveries/${id}`),
+      app.post(`/deliveries/${id}/resend`),
     ]);
     expect(replies.map((r) => r.status)).toEqual(replies.map(() => 401));
   });

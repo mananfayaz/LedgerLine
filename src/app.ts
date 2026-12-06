@@ -3,6 +3,7 @@ import { requireApiKey } from "./auth/middleware.js";
 import { AppError } from "./errors.js";
 import { bigintReplacer } from "./json.js";
 import { accountsRouter } from "./routes/accounts.js";
+import { deliveriesRouter } from "./routes/deliveries.js";
 import { eventsRouter } from "./routes/events.js";
 import { holdsRouter } from "./routes/holds.js";
 import { transactionsRouter, transfersRouter } from "./routes/transfers.js";
@@ -33,6 +34,7 @@ export function createApp(): Express {
   app.use("/holds", holdsRouter);
   app.use("/events", eventsRouter);
   app.use("/webhook-endpoints", webhookEndpointsRouter);
+  app.use("/deliveries", deliveriesRouter);
 
   // Unknown URL → 404
   app.use((req, res) => {

@@ -4,7 +4,14 @@ import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { pool, withTransaction } from "../src/db.js";
 import { recordEvent } from "../src/ledger/events.js";
-import { claimJobs, finishJob, runOnce } from "../src/webhooks/deliveries.js";
+import {
+  claimJobs,
+  finishJob,
+  MAX_ATTEMPTS,
+  RETRY_DELAYS_SECONDS,
+  retryDelaySeconds,
+  runOnce,
+} from "../src/webhooks/deliveries.js";
 import { makeSafeLookup, sendWebhook } from "../src/webhooks/send.js";
 import { sign, verifySignature } from "../src/webhooks/signature.js";
 import { asNewOwner, type Client } from "./as-owner.js";
@@ -27,6 +34,10 @@ const shop = createServer((req, res) => {
     const path = req.url ?? "";
     received.push({ path, headers: req.headers, body });
     if (path === "/silent") return; // never answers
+    const flaky = /^\/flaky\/(\d+)\//.exec(path);
+    if (flaky && received.filter((x) => x.path === path).length <= Number(flaky[1])) {
+      return void res.writeHead(503).end();
+    }
     if (path === "/broken") return void res.writeHead(500).end();
     if (path === "/redirect") return void res.writeHead(302, { Location: `${shopUrl}/elsewhere` }).end();
     if (path === "/endless") {
@@ -97,7 +108,7 @@ async function payTo(as: Client, amount = 100) {
 
 async function jobsFor(endpointId: string) {
   const { rows } = await pool.query(
-    `SELECT id, status, attempts, response_status, error, claimed_until
+    `SELECT id, status, attempts, response_status, error, next_attempt_at, finished_at
      FROM deliveries WHERE endpoint_id = $1 ORDER BY created_at`,
     [endpointId],
   );
@@ -105,6 +116,29 @@ async function jobsFor(endpointId: string) {
 }
 
 const receivedAt = (path: string) => received.filter((r) => r.path === path);
+
+// Pretend the wait is over: make this sign-up's pending deliveries due now.
+const makeDue = (endpointId: string) =>
+  pool.query(
+    "UPDATE deliveries SET next_attempt_at = now() - interval '1 second' WHERE endpoint_id = $1 AND status = 'pending'",
+    [endpointId],
+  );
+
+// Keep making it due and sending, `times` times.
+async function tryAgain(endpointId: string, times: number) {
+  for (let i = 0; i < times; i++) {
+    await makeDue(endpointId);
+    await sendEverything();
+  }
+}
+
+async function attemptLog(deliveryId: string) {
+  const { rows } = await pool.query(
+    "SELECT attempt, response_status, error FROM delivery_attempts WHERE delivery_id = $1 ORDER BY attempt",
+    [deliveryId],
+  );
+  return rows;
+}
 
 // --- tests -------------------------------------------------------------------
 
@@ -172,7 +206,7 @@ describe("sending", () => {
     // It matches what the API shows for the same event.
     expect((await payee.get(`/events/${message.id}`)).body).toMatchObject(message);
     expect(await jobsFor(id)).toMatchObject([
-      { status: "delivered", attempts: 1, response_status: 200, error: null, claimed_until: null },
+      { status: "delivered", attempts: 1, response_status: 200, error: null },
     ]);
   });
 
@@ -191,13 +225,13 @@ describe("sending", () => {
     ["an error answer", "/broken", 500, /answered 500/],
     ["a redirect, without following it", "/redirect", 302, /answered 302/],
     ["no answer", "/silent", null, /too long/],
-  ])("records %s as failed", async (_name, path, status, error) => {
+  ])("records %s, and schedules a retry", async (_name, path, status, error) => {
     const payee = await asNewOwner();
     const { id } = await signUp(payee, path);
     await payTo(payee);
     await sendEverything();
     const [job] = await jobsFor(id);
-    expect(job).toMatchObject({ status: "failed", response_status: status });
+    expect(job).toMatchObject({ status: "pending", attempts: 1, response_status: status });
     expect(job!.error).toMatch(error);
     expect(receivedAt("/elsewhere")).toHaveLength(0);
   });
@@ -216,7 +250,7 @@ describe("sending", () => {
     const good = await signUp(payee, "/fine");
     await payTo(payee);
     await runOnce({ limit: 50, send: onlyToShop });
-    expect(await jobsFor(bad.id)).toMatchObject([{ status: "failed" }]);
+    expect(await jobsFor(bad.id)).toMatchObject([{ status: "pending", attempts: 1 }]);
     expect(await jobsFor(good.id)).toMatchObject([{ status: "delivered" }]);
   });
 
@@ -230,7 +264,7 @@ describe("sending", () => {
         throw new Error("sender crashed");
       },
     });
-    expect(await jobsFor(id)).toMatchObject([{ status: "failed", error: "sender crashed" }]);
+    expect(await jobsFor(id)).toMatchObject([{ status: "pending", error: "sender crashed" }]);
   });
 
   it("waits while a sign-up is switched off, then sends", async () => {
@@ -286,7 +320,7 @@ describe("many workers", () => {
     } finally {
       await other.query("ROLLBACK");
       other.release();
-      await pool.query("UPDATE deliveries SET claimed_until = NULL WHERE endpoint_id = $1", [id]);
+      await pool.query("UPDATE deliveries SET next_attempt_at = now() WHERE endpoint_id = $1", [id]);
     }
   });
 
@@ -302,13 +336,15 @@ describe("many workers", () => {
     expect(mine(await claimJobs(50), jobId)).toBeUndefined(); // still claimed
 
     // Pretend the first worker went silent and its minute ran out.
-    await pool.query("UPDATE deliveries SET claimed_until = now() - interval '1 second' WHERE id = $1", [jobId]);
+    await pool.query("UPDATE deliveries SET next_attempt_at = now() - interval '1 second' WHERE id = $1", [jobId]);
     const second = mine(await claimJobs(50), jobId)!;
     expect(second.attempt).toBe(2);
 
     expect(await finishJob(first, { status: null, error: "late" })).toBe(false);
     expect(await finishJob(second, { status: 200, error: null })).toBe(true);
     expect(await jobsFor(id)).toMatchObject([{ status: "delivered", attempts: 2, error: null }]);
+    // Only the try that counted is in the log.
+    expect(await attemptLog(jobId)).toEqual([{ attempt: 2, response_status: 200, error: null }]);
   });
 });
 
@@ -383,5 +419,166 @@ describe("safe addresses when sending", () => {
     const byName = shopUrl.replace("127.0.0.1", "localhost");
     const res = await sendWebhook(`${byName}/byname`, {}, "{}", { timeoutMs: 2000, allowLocal: true });
     expect(res).toEqual({ status: 200, error: null });
+  });
+});
+
+describe("retries", () => {
+  it("wait longer after each failed try, with a little randomness", () => {
+    expect(RETRY_DELAYS_SECONDS).toEqual([60, 300, 1800, 7200, 21600, 43200]);
+    expect(MAX_ATTEMPTS).toBe(7);
+    expect(retryDelaySeconds(1, () => 0.5)).toBe(60); // middle of the range
+    expect(retryDelaySeconds(1, () => 0)).toBe(48); // 20% sooner
+    expect(retryDelaySeconds(1, () => 1)).toBe(72); // 20% later
+    expect(retryDelaySeconds(6, () => 0.5)).toBe(43200);
+    expect(retryDelaySeconds(7, () => 0.5)).toBeNull(); // the last try: no more
+  });
+
+  it("schedule the next try instead of sending again at once", async () => {
+    const payee = await asNewOwner();
+    const { id } = await signUp(payee, "/broken");
+    await payTo(payee);
+    const before = Date.now();
+    await sendEverything();
+    await sendEverything(); // not due yet, so nothing happens
+
+    const [job] = await jobsFor(id);
+    expect(job).toMatchObject({ status: "pending", attempts: 1, finished_at: null });
+    const wait = (job!.next_attempt_at.getTime() - before) / 1000;
+    expect(wait).toBeGreaterThan(40);
+    expect(wait).toBeLessThan(80);
+  });
+
+  it("deliver once the shop is back", async () => {
+    const payee = await asNewOwner();
+    const path = `/flaky/2/${randomUUID()}`; // fails twice, then works
+    const { id } = await signUp(payee, path);
+    await payTo(payee);
+    await sendEverything();
+    await tryAgain(id, 2);
+
+    const [job] = await jobsFor(id);
+    expect(job).toMatchObject({ status: "delivered", attempts: 3, response_status: 200, error: null });
+    expect(await attemptLog(job!.id)).toEqual([
+      { attempt: 1, response_status: 503, error: "Receiver answered 503" },
+      { attempt: 2, response_status: 503, error: "Receiver answered 503" },
+      { attempt: 3, response_status: 200, error: null },
+    ]);
+    // Every try sent the same event id, so the shop can spot repeats.
+    expect(new Set(receivedAt(path).map((x) => x.headers["ledgerline-event-id"])).size).toBe(1);
+  });
+
+  it("give up after the last try and mark the delivery dead", async () => {
+    const payee = await asNewOwner();
+    const { id } = await signUp(payee, "/broken");
+    await payTo(payee);
+    await sendEverything();
+    await tryAgain(id, MAX_ATTEMPTS + 2); // more chances than allowed
+
+    const [job] = await jobsFor(id);
+    expect(job).toMatchObject({ status: "dead", attempts: MAX_ATTEMPTS, response_status: 500 });
+    expect(job!.finished_at).not.toBeNull();
+    expect(await attemptLog(job!.id)).toHaveLength(MAX_ATTEMPTS);
+  });
+
+  it("count a worker crash as a try, so a message that keeps crashing ends up dead", async () => {
+    const payee = await asNewOwner();
+    const { id } = await signUp(payee, "/doomed");
+    await payTo(payee);
+    const jobId = (await jobsFor(id))[0]!.id;
+
+    let last;
+    for (let i = 0; i < MAX_ATTEMPTS; i++) {
+      await makeDue(id); // the crashed worker's minute ran out
+      last = (await claimJobs(50)).find((j) => j.id === jobId)!; // ...and it crashed again
+    }
+    expect(last!.attempt).toBe(MAX_ATTEMPTS);
+    await finishJob(last!, { status: null, error: "crashed the worker" });
+    expect(await jobsFor(id)).toMatchObject([{ status: "dead" }]);
+  });
+});
+
+describe("seeing deliveries and resending by hand", () => {
+  // A sign-up whose shop is down: its one delivery is already dead.
+  async function deadDelivery(path = "/broken") {
+    const payee = await asNewOwner();
+    const endpoint = await signUp(payee, path);
+    await payTo(payee);
+    await sendEverything();
+    await tryAgain(endpoint.id, MAX_ATTEMPTS);
+    const [job] = await jobsFor(endpoint.id);
+    expect(job!.status).toBe("dead");
+    return { payee, endpointId: endpoint.id, deliveryId: job!.id as string };
+  }
+
+  it("lists a sign-up's deliveries, and can show only dead ones", async () => {
+    const { payee, endpointId, deliveryId } = await deadDelivery();
+    await payTo(payee); // a second one, still pending
+    const all = (await payee.get(`/webhook-endpoints/${endpointId}/deliveries`)).body.data;
+    expect(all.map((d: { status: string }) => d.status)).toEqual(["pending", "dead"]); // newest first
+
+    const dead = (await payee.get(`/webhook-endpoints/${endpointId}/deliveries?status=dead`)).body.data;
+    expect(dead).toEqual([
+      expect.objectContaining({
+        id: deliveryId,
+        eventType: "transfer.completed",
+        status: "dead",
+        attempts: MAX_ATTEMPTS,
+        nextAttemptAt: null,
+        responseStatus: 500,
+      }),
+    ]);
+    expect((await payee.get(`/webhook-endpoints/${endpointId}/deliveries?status=lost`)).status).toBe(400);
+  });
+
+  it("shows one delivery with every try it took", async () => {
+    const { payee, deliveryId } = await deadDelivery();
+    const res = await payee.get(`/deliveries/${deliveryId}`);
+    expect(res.status).toBe(200);
+    expect(res.body.attemptLog).toHaveLength(MAX_ATTEMPTS);
+    expect(res.body.attemptLog[0]).toMatchObject({ attempt: 1, responseStatus: 500 });
+  });
+
+  it("resends a dead delivery: one more try, with no automatic retries after it", async () => {
+    const path = `/flaky/${MAX_ATTEMPTS + 1}/${randomUUID()}`; // fails 8 times, then works
+    const { payee, endpointId, deliveryId } = await deadDelivery(path);
+
+    // The shop is still down: one try, then dead again.
+    const resent = await payee.post(`/deliveries/${deliveryId}/resend`);
+    expect(resent.status).toBe(200);
+    expect(resent.body).toMatchObject({ status: "pending", attempts: MAX_ATTEMPTS });
+    await sendEverything();
+    await tryAgain(endpointId, 2); // no more tries come
+    expect(await jobsFor(endpointId)).toMatchObject([{ status: "dead", attempts: MAX_ATTEMPTS + 1 }]);
+
+    // The shop is back: resending works.
+    await payee.post(`/deliveries/${deliveryId}/resend`);
+    await sendEverything();
+    expect(await jobsFor(endpointId)).toMatchObject([{ status: "delivered", attempts: MAX_ATTEMPTS + 2 }]);
+    expect(await attemptLog(deliveryId)).toHaveLength(MAX_ATTEMPTS + 2);
+  });
+
+  it("only resends dead deliveries", async () => {
+    const payee = await asNewOwner();
+    const { id } = await signUp(payee, "/fine");
+    await payTo(payee);
+    const [job] = await jobsFor(id);
+
+    const whilePending = await payee.post(`/deliveries/${job!.id}/resend`);
+    expect(whilePending.status).toBe(409);
+    expect(whilePending.body.error.code).toBe("delivery_not_dead");
+
+    await sendEverything();
+    expect((await payee.post(`/deliveries/${job!.id}/resend`)).status).toBe(409); // delivered
+    expect(receivedAt("/fine")).toHaveLength(1);
+  });
+
+  it("hides deliveries from everyone else", async () => {
+    const { endpointId, deliveryId } = await deadDelivery();
+    const stranger = await asNewOwner();
+    expect((await stranger.get(`/webhook-endpoints/${endpointId}/deliveries`)).status).toBe(404);
+    expect((await stranger.get(`/deliveries/${deliveryId}`)).status).toBe(404);
+    expect((await stranger.post(`/deliveries/${deliveryId}/resend`)).status).toBe(404);
+    expect((await bank.post(`/deliveries/${deliveryId}/resend`)).status).toBe(404); // operators too
+    expect((await jobsFor(endpointId))[0]!.status).toBe("dead");
   });
 });

@@ -11,6 +11,7 @@ import {
   rotateSecret,
   updateEndpoint,
 } from "../webhooks/endpoints.js";
+import { listDeliveries } from "../webhooks/deliveries.js";
 import { webhookUrlProblem } from "../webhooks/url.js";
 
 export const webhookEndpointsRouter = Router();
@@ -25,6 +26,11 @@ const WebhookUrl = z
 
 const EventTypes = z.array(z.enum(EVENT_TYPES)).min(1).max(20);
 const Description = z.string().trim().max(500);
+
+const DeliveriesQuery = z.object({
+  status: z.enum(["pending", "delivered", "dead"]).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
 
 // strictObject rejects unknown fields, so a typo like "event_types" is reported
 // instead of being quietly ignored.
@@ -88,5 +94,17 @@ webhookEndpointsRouter.post(
     const id = validate(Id, req.params.id);
     res.setHeader("Cache-Control", "no-store");
     res.json(await rotateSecret(id, callerOf(req).id));
+  }),
+);
+
+// GET /webhook-endpoints/:id/deliveries?status=dead → what was sent there, newest first
+webhookEndpointsRouter.get(
+  "/:id/deliveries",
+  asyncHandler(async (req, res) => {
+    const id = validate(Id, req.params.id);
+    const q = validate(DeliveriesQuery, req.query);
+    const ownerId = callerOf(req).id;
+    await getEndpoint(id, ownerId); // 404 unless this sign-up is theirs
+    res.json({ data: await listDeliveries(id, ownerId, q) });
   }),
 );
