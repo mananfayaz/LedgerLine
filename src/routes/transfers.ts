@@ -13,6 +13,9 @@ const TransferBody = z.object({
   toAccountId: Id,
   amount: Amount,
   description: z.string().max(500).optional(),
+  // The bank's id for this payment (e.g. a UTR number). Reconciliation uses it
+  // to pair this transfer with the right line on the bank statement.
+  reference: z.string().trim().min(1).max(100).optional(),
 });
 
 // POST /transfers → move money from one account to another

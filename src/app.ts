@@ -6,6 +6,7 @@ import { accountsRouter } from "./routes/accounts.js";
 import { deliveriesRouter } from "./routes/deliveries.js";
 import { eventsRouter } from "./routes/events.js";
 import { holdsRouter } from "./routes/holds.js";
+import { reconciliationsRouter, STATEMENT_BODY_LIMIT } from "./routes/reconciliations.js";
 import { transactionsRouter, transfersRouter } from "./routes/transfers.js";
 import { webhookEndpointsRouter } from "./routes/webhook-endpoints.js";
 
@@ -26,6 +27,9 @@ export function createApp(): Express {
   // Everything below this line needs an API key. The key is checked before the
   // body is read, so strangers can't make us process their data.
   app.use(requireApiKey);
+  // A bank statement can be much bigger than any other request, so only this
+  // route accepts large bodies. Everything else keeps the small default limit.
+  app.use("/reconciliations", express.json({ limit: STATEMENT_BODY_LIMIT }));
   app.use(express.json());
 
   app.use("/accounts", accountsRouter);
@@ -35,6 +39,7 @@ export function createApp(): Express {
   app.use("/events", eventsRouter);
   app.use("/webhook-endpoints", webhookEndpointsRouter);
   app.use("/deliveries", deliveriesRouter);
+  app.use("/reconciliations", reconciliationsRouter);
 
   // Unknown URL → 404
   app.use((req, res) => {
@@ -53,6 +58,11 @@ export function createApp(): Express {
     // Malformed JSON in the request body
     if (err instanceof SyntaxError && "body" in err) {
       res.status(400).json({ error: { code: "invalid_json", message: "Request body is not valid JSON" } });
+      return;
+    }
+    // A request body over the size limit
+    if ((err as { type?: string }).type === "entity.too.large") {
+      res.status(413).json({ error: { code: "body_too_large", message: "Request body is too large" } });
       return;
     }
     // Anything else is a bug on our side. Log it, but never leak internals to the client.

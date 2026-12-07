@@ -25,6 +25,7 @@ export interface Entry {
 export interface Transaction {
   id: string;
   description: string | null;
+  reference: string | null; // the bank's id for this payment, used by reconciliation
   createdAt: Date;
   entries: Entry[];
 }
@@ -184,6 +185,7 @@ export interface TransferInput {
   toAccountId: string;
   amount: bigint;
   description?: string;
+  reference?: string;
 }
 
 // A transfer requested through the API: moves the money AND announces it
@@ -227,8 +229,9 @@ export async function moveMoney(
 
   // STEP 3: Record it. One transaction, two entries that cancel out.
   const { rows: txRows } = await client.query(
-    "INSERT INTO transactions (description) VALUES ($1) RETURNING id, description, created_at",
-    [input.description ?? null],
+    `INSERT INTO transactions (description, reference) VALUES ($1, $2)
+     RETURNING id, description, reference, created_at`,
+    [input.description ?? null, input.reference ?? null],
   );
   const tx = txRows[0];
 
@@ -243,13 +246,13 @@ export async function moveMoney(
     );
   }
 
-  return { id: tx.id, description: tx.description, createdAt: tx.created_at, entries };
+  return { id: tx.id, description: tx.description, reference: tx.reference, createdAt: tx.created_at, entries };
 }
 
 // Visible to both sides: anyone who owns an account in it.
 export async function getTransaction(id: string, ownerId: string): Promise<Transaction> {
   const { rows: txRows } = await pool.query(
-    `SELECT t.id, t.description, t.created_at
+    `SELECT t.id, t.description, t.reference, t.created_at
      FROM transactions t
      WHERE t.id = $1
        AND EXISTS (SELECT 1 FROM entries e JOIN accounts a ON a.id = e.account_id
@@ -266,6 +269,7 @@ export async function getTransaction(id: string, ownerId: string): Promise<Trans
   return {
     id: tx.id,
     description: tx.description,
+    reference: tx.reference,
     createdAt: tx.created_at,
     entries: entryRows.map((r) => ({ accountId: r.account_id, amount: r.amount })),
   };

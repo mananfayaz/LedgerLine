@@ -4,7 +4,7 @@
 
 A **double-entry ledger and payments API** built with TypeScript, Node.js, Express and PostgreSQL.
 
-It handles the parts of moving money that are easy to get wrong: keeping every transaction balanced, never spending the same rupee twice under concurrent load, making retries safe, reserving funds before charging them (card-style authorize and capture), keeping each client's data separate, and telling other systems what happened through signed webhooks that are never lost.
+It handles the parts of moving money that are easy to get wrong: keeping every transaction balanced, never spending the same rupee twice under concurrent load, making retries safe, reserving funds before charging them (card-style authorize and capture), keeping each client's data separate, telling other systems what happened through signed webhooks that are never lost, and checking the ledger against the bank's own statement.
 
 **Highlights**
 
@@ -16,7 +16,8 @@ It handles the parts of moving money that are easy to get wrong: keeping every t
 - **API keys and per-client access control.** Keys are stored only as hashes. Each client can see and use only its own accounts, holds, events and webhooks.
 - **Transactional outbox.** Every money movement records an event, and the webhook jobs for it, in the same database transaction. No event is lost, and none is sent for a payment that was rolled back.
 - **Signed webhooks with retries.** A separate worker delivers events signed with HMAC-SHA256, shares work safely between several workers (`FOR UPDATE SKIP LOCKED`), retries failures with exponential backoff and jitter, and blocks deliveries to private network addresses (SSRF).
-- **155 integration tests against a real PostgreSQL.** The safeguards were checked by deliberately breaking them more than 70 times and confirming that the tests fail.
+- **Bank reconciliation.** Upload a bank statement (CSV) and get a report of what matches, what differs and what is missing on either side. Amounts are parsed without floating point, a file with any bad line is rejected whole, and the database guarantees that no bank line or ledger entry is paired twice.
+- **201 tests, almost all against a real PostgreSQL.** The safeguards were checked by deliberately breaking them more than 110 times and confirming that the tests fail.
 
 ---
 
@@ -73,6 +74,7 @@ erDiagram
     transactions {
         uuid id PK
         text description
+        text reference "the bank's id, e.g. a UTR"
     }
     entries {
         bigint id PK
@@ -136,6 +138,41 @@ erDiagram
     }
 ```
 
+Reconciliation:
+
+```mermaid
+erDiagram
+    accounts ||--o{ reconciliations : "checked by"
+    reconciliations ||--|{ statement_lines : "uploaded"
+    reconciliations ||--|{ reconciliation_items : "reports"
+    statement_lines |o--o| reconciliation_items : "paired in"
+    entries |o--o{ reconciliation_items : "paired in"
+
+    reconciliations {
+        uuid id PK
+        uuid account_id FK
+        date period_start
+        date period_end
+        text time_zone
+        text file_sha256 "same file twice is refused"
+        bigint statement_total
+        bigint ledger_total
+    }
+    statement_lines {
+        bigint id PK
+        int line_number
+        date date
+        text reference
+        bigint amount "paise"
+    }
+    reconciliation_items {
+        text status "matched | amount_differs | missing_in_ledger | missing_at_bank"
+        text method "reference | amount_and_date"
+        bigint statement_line_id FK "unique"
+        bigint entry_id FK "unique per report"
+    }
+```
+
 ```
 balance           = sum of the account's entries
 available balance = balance − pending holds
@@ -178,6 +215,9 @@ Subscribers choose the URL, and our server calls it. URLs must use `https` and m
 **11. Failed deliveries are retried with backoff, then marked dead.**
 A failed delivery is tried again after about 1 minute, 5 minutes, 30 minutes, 2 hours, 6 hours and 12 hours, with ±20% jitter so that a recovering receiver is not hit by every retry at once. After the 7th try (about 21 hours) it is marked dead and can be resent by hand. Every try is logged.
 
+**12. Reconciliation pairs the strongest evidence first, one-to-one.**
+An operator uploads the bank's statement for one of their accounts. Each bank line is paired with at most one ledger entry. First by **reference** (the bank's payment ID, such as a UTR, saved on the transfer): the same reference with a different amount is reported as `amount_differs`. Then by **amount and date**: equal amounts at most 2 days apart, because banks often book a payment a day or two later. Equally close pairs go first to the line with fewer options, so an early line can't take the only entry a later line could use. Entries from 2 days either side of the period are considered too, so a payment made on 31 March can pair with the bank's 1 April line, but unpaired ones from those extra days are left to the neighbouring statement. Dates are worked out in the bank's time zone (`Asia/Kolkata`, for example), because 1 a.m. on 1 April in India is still 31 March in UTC. Amounts are parsed as text into whole paise, never through floating point (`1.13 × 100` is `112.99999999999999`). The report is saved once and never changes, and the database itself refuses a report that pairs a line or an entry twice, uses another upload's line, or uses an entry from a different account.
+
 ---
 
 ## API
@@ -204,11 +244,14 @@ Every request except `/health` needs an API key: `Authorization: Bearer sk_...`.
 | `GET` | `/webhook-endpoints/:id/deliveries` | What was sent there, newest first (`?status=dead`) | – |
 | `GET` | `/deliveries/:id` | One delivery, with every attempt | – |
 | `POST` | `/deliveries/:id/resend` | One more try for a dead delivery | – |
+| `POST` | `/reconciliations` | Upload a bank statement CSV for one of your accounts and get the report (operators only) | – |
+| `GET` | `/reconciliations/:id` | A report's summary: counts and both totals | – |
+| `GET` | `/reconciliations/:id/items` | The report's rows (`?status=`, `?limit=`, `?after=` cursor) | – |
 | `GET` | `/health` | Liveness check (no key needed) | – |
 
 Event types: `transfer.completed`, `hold.created`, `hold.captured`, `hold.voided`.
 
-Every error has the same shape: `{ "error": { "code", "message", "details"? } }`. Codes include `validation_error`, `invalid_json` and `missing_idempotency_key` (400), `unauthorized` (401), `operator_only` and `not_payee` (403), `not_found` (404), `hold_not_pending` and `delivery_not_dead` (409), and `insufficient_funds`, `currency_mismatch`, `same_account`, `capture_exceeds_hold` and `idempotency_key_reused` (422).
+Every error has the same shape: `{ "error": { "code", "message", "details"? } }`. Codes include `validation_error`, `invalid_json` and `missing_idempotency_key` (400), `unauthorized` (401), `operator_only` and `not_payee` (403), `not_found` (404), `hold_not_pending`, `delivery_not_dead` and `duplicate_statement` (409), `body_too_large` (413), and `insufficient_funds`, `currency_mismatch`, `same_account`, `capture_exceeds_hold`, `idempotency_key_reused`, `invalid_statement` and `too_many_entries` (422).
 
 ### Example session
 
@@ -276,6 +319,31 @@ Ledgerline-Signature: t=1796000000,v1=5f8a…
 }
 ```
 
+**Reconciling March against the bank's statement** (from the tests; a transfer's `reference` is set with `"reference": "UTR1"` when it is made):
+
+```http
+POST /reconciliations
+
+{
+  "accountId": "c3d1…",
+  "periodStart": "2025-03-01",
+  "periodEnd": "2025-03-31",
+  "csv": "date,reference,description,amount\n2025-03-04,UTR1,Customer payment,500.00\n2025-03-10,utr2,Payout,-205.00\n..."
+}
+```
+```json
+201 Created
+{
+  "id": "5e0a…",
+  "statementLines": 5,
+  "counts": { "matched": 2, "amountDiffers": 1, "missingInLedger": 2, "missingAtBank": 2 },
+  "totals": { "statement": 49500, "ledger": 46000, "difference": 3500 },
+  "reconciled": false
+}
+```
+
+`GET /reconciliations/5e0a…/items?status=amount_differs` then shows the bank line next to the ledger entry, with `"difference": -500`: the bank sent ₹5 more than we recorded.
+
 ---
 
 ## Running locally
@@ -333,8 +401,9 @@ The tests run against a real PostgreSQL database, not mocks, because most of the
 | Webhook subscriptions | Secrets are shown only once; unsafe URLs (private IPs, hex and IPv6 tricks, cloud metadata) are refused |
 | Delivery | Signatures verify; only matching, enabled subscriptions of involved clients get jobs; 8 concurrent workers deliver 20 events exactly once; a crashed worker's job is taken over; slow, silent, redirecting and endless responses are handled |
 | Retries | Backoff schedule and jitter; a recovering receiver gets the message; dead after 7 tries; manual resend |
+| Reconciliation | Exact paise parsing; quoted CSV fields; a bad line rejects the whole file; reference, amount-and-date and one-to-one pairing; time zones and month ends; duplicate and simultaneous uploads; a 10,000-line statement; operator-only and per-owner access; saved reports can't be changed |
 
-**The tests were checked by breaking the code.** More than 70 times, a safeguard was deliberately removed or weakened (a lock, an ownership filter, the signature, the retry schedule, the SSRF check and so on) to confirm that a test fails. When a break went unnoticed, it led to a new test or to removing code that turned out to do nothing. Two examples:
+**The tests were checked by breaking the code.** More than 110 times, a safeguard was deliberately removed or weakened (a lock, an ownership filter, the signature, the retry schedule, the SSRF check, a reconciliation pairing rule and so on) to confirm that a test fails. When a break went unnoticed, it led to a new test or to removing code that turned out to do nothing. Two examples:
 
 - **Without the row lock,** 12–13 of the 20 concurrent transfers succeeded and the balance went to −₹700 or −₹800.
 - **With a naive check-then-insert idempotency check,** several of the 10 simultaneous duplicate requests failed with server errors (500) instead of all receiving the same result.
@@ -357,6 +426,7 @@ migrations/                SQL migrations, applied in order
   006_owners_and_api_keys.sql
   007_deliveries.sql
   008_delivery_retries.sql
+  009_reconciliation.sql      statement uploads, lines and reports
 src/
   app.ts                   Express app, routes, error handler
   worker.ts                the webhook worker process
@@ -372,9 +442,13 @@ src/
     send.ts                safe HTTP sending
     signature.ts           signing and verifying
     url.ts                 URL safety rules
+  reconciliation/
+    statement.ts           reading and checking the CSV
+    match.ts               pairing lines with entries (no database)
+    service.ts             saving and reading reports
   routes/                  HTTP layer: validation and responses
 scripts/                   local Postgres, migrations, API keys, pretend receiver
-test/                      integration tests (Vitest + Supertest)
+test/                      tests (Vitest + Supertest), mostly against the database
 ```
 
 ## Known limitations
@@ -383,11 +457,12 @@ test/                      integration tests (Vitest + Supertest)
 - **Webhook secrets are stored unencrypted.** Signing needs the original secret, so it cannot be hashed like an API key. Encrypting it at rest is the next step.
 - **No rate limiting.** One client could send requests as fast as it likes.
 - **The delivery list is not paged.** It returns at most 100 deliveries.
+- **Reconciliation assumes 2 decimal places** (rupees and paise, dollars and cents), one CSV layout, and at most 10,000 lines (5 MB) per file. It reports differences but does not fix them, and statements are uploaded by hand rather than fetched from the bank.
+- **Reconciliation pairing is greedy.** It handles the common cases well, but in rare tangles of equal amounts on nearby dates a perfect pairing algorithm could pair one more line.
 - **No ordering guarantee for webhooks.** Retries mean a later event can arrive before an earlier one. Receivers that need the order can compare `createdAt`, or fetch the event from `GET /events/:id` for its `sequence` number.
 
 ## Roadmap
 
-- Reconciliation: match the ledger against a bank statement file
 - OpenAPI documentation
 - Load testing with k6
 - Deployment to Azure
