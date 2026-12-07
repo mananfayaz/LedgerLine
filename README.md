@@ -18,6 +18,7 @@ It handles the parts of moving money that are easy to get wrong: keeping every t
 - **Signed webhooks with retries.** A separate worker delivers events signed with HMAC-SHA256, shares work safely between several workers (`FOR UPDATE SKIP LOCKED`), retries failures with exponential backoff and jitter, and blocks deliveries to private network addresses (SSRF).
 - **Bank reconciliation.** Upload a bank statement (CSV) and get a report of what matches, what differs and what is missing on either side. Amounts are parsed without floating point, a file with any bad line is rejected whole, and the database guarantees that no bank line or ledger entry is paired twice.
 - **OpenAPI 3.1 documentation that can't drift.** It's generated from the same Zod schemas that validate requests, served as an interactive page at `/docs`, and the tests check real responses from every route against it.
+- **Load tested with k6.** About 930 transfers per second (p95 86 ms) and 1,700 requests per second in a mixed workload on one laptop, with zero errors. After every run, a check confirms that no money was created or lost and that every payment k6 saw succeed is in the database, and no more.
 - **207 tests, almost all against a real PostgreSQL.** The safeguards were checked by deliberately breaking them more than 140 times and confirming that the tests fail.
 
 ---
@@ -352,6 +353,40 @@ POST /reconciliations
 
 ---
 
+## Performance
+
+Measured with [k6](https://k6.io) on one laptop: Intel i7-11370H (4 cores, 8 threads), 16 GB RAM, Windows 11, PostgreSQL 18. The API, the database and k6 all ran on the **same machine**, competing for the same CPU, so these numbers are a floor, not a ceiling. Each run lasted 30 seconds against a fresh database, using the compiled API with 2 workers.
+
+| Scenario | What it does | Requests/s | Payments/s | Median | p95 | p99 | Errors |
+|---|---|---|---|---|---|---|---|
+| **Transfers** | 50 users paying each other between 200 accounts | 931 | 931 | 49 ms | 86 ms | 122 ms | 0 |
+| **Mixed** | 70% balance reads, 20% transfers, 10% holds (create, then capture) | 1,720 | 471 | 25 ms | 53 ms | 73 ms | 0 |
+| **Retry storm** | Every payment sent 10 times at once with the same Idempotency-Key | 1,897 | 190 | 49 ms | 67 ms | 91 ms | 0 |
+| **One hot account** | 50 users all paying ₹1 from one account holding ₹5,000 | 423 | 166 | 95 ms | 194 ms | 256 ms | 0 |
+
+**Correctness under load.** After every run, a script checks the database: all entries still sum to exactly 0, every transaction balances, no account is overdrawn (counting pending holds), and the number of payments in the database equals the number k6 saw succeed. In the retry storm, each group of 10 identical requests produced exactly one payment and nine replays. In the hot-account run, exactly 5,000 of 12,722 attempts succeeded, the account ended at ₹0.00, and the rest were refused with `insufficient_funds`.
+
+**The hot account is slow on purpose.** Every payment from one account must wait for the one before it to commit, because of the row lock (design decision 3). That limits a single account to about 166 payments per second here, which is the price of never overspending. Payments between different accounts don't wait for each other.
+
+**Finding the bottleneck.** The first runs used one API process and reached 743 transfers per second, with the median latency rising from 14 ms at 10 users to 65 ms at 50.
+
+- **More database connections didn't help** (10, 20 and 40 all gave 670–740 per second), so the pool wasn't the limit.
+- **CPU measurements showed why:** the API process used exactly one full core, while PostgreSQL used about 2 of the 8. Node runs JavaScript on one thread.
+- **A CPU profile showed no single hot spot.** The time was spread across HTTP handling, JSON, validation and the database driver, so there was nothing obvious to optimise.
+- **The fix was more cores.** `src/cluster.ts` runs several copies of the API on one port, using Node's `cluster` module. This is safe because the API keeps no state in memory, and locks and idempotency are enforced by PostgreSQL. Two workers raised throughput by 25% for transfers and 77% for the mixed workload.
+- **More than 2 workers made it slower here.** With 4 workers the whole laptop was at 100% CPU (PostgreSQL 4.4 cores, API 2.2, k6 0.7), so extra workers only took CPU away from the database. With the database on its own server, more workers would keep helping.
+
+To run a scenario yourself (k6 must be installed):
+
+```bash
+npm run load -- transfers            # or: hot, mix, retries
+npm run load -- mix 100 60s          # 100 virtual users for 60 seconds
+```
+
+Set `WEB_CONCURRENCY=2` first to use 2 API workers. Each run builds a separate `ledgerline_load` database, so development and test data are never touched.
+
+---
+
 ## Running locally
 
 Requires **Node.js 20+**. No Docker is needed: `npm run db:start` downloads and runs a real PostgreSQL 18 server. If you prefer Docker, `docker compose up -d` does the same.
@@ -379,12 +414,14 @@ To watch webhooks arrive, subscribe with the URL `http://localhost:4000/hooks` a
 | Script | What it does |
 |---|---|
 | `npm run dev` | Start the API with auto-reload |
+| `npm start` / `npm run start:cluster` | Start the compiled API (`npm run build` first): one process, or one worker per CPU core (`WEB_CONCURRENCY` to choose) |
 | `npm run worker` | Start a webhook worker (several can run at once) |
 | `npm run db:start` | Start a local PostgreSQL (data is kept in `~/.ledgerline/pgdata`) |
 | `npm run db:migrate` | Apply new migrations from `migrations/` |
 | `npm run keys` | Make (`create`, `create-operator`), `list` and `revoke` API keys |
 | `npm run receiver` | A pretend webhook receiver on port 4000, for trying things out |
 | `npm test` | Rebuild the test database, then run every test |
+| `npm run load -- <scenario>` | Run a k6 load test against a fresh load-test database, then check the money adds up |
 | `npm run typecheck` | TypeScript strict-mode check |
 
 Local URLs such as `http://localhost` are accepted for webhooks only when `NODE_ENV` is not `production`. A deployment must set `NODE_ENV=production`.
@@ -436,6 +473,7 @@ migrations/                SQL migrations, applied in order
   009_reconciliation.sql      statement uploads, lines and reports
 src/
   app.ts                   Express app, routes, error handler
+  cluster.ts               runs one API worker per CPU core
   worker.ts                the webhook worker process
   auth/                    API keys and the key check
   ledger/
@@ -458,6 +496,9 @@ src/
     document.ts            builds the OpenAPI document from request and response schemas
   routes/                  HTTP layer: validation and responses
 scripts/                   local Postgres, migrations, API keys, pretend receiver
+load/
+  run.ts                   builds the load database, starts the API, runs k6, checks the money
+  k6/scenarios.js          the four load scenarios
 test/                      tests (Vitest + Supertest), mostly against the database
 ```
 
@@ -473,5 +514,4 @@ test/                      tests (Vitest + Supertest), mostly against the databa
 
 ## Roadmap
 
-- Load testing with k6
 - Deployment to Azure

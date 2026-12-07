@@ -3,7 +3,7 @@ import { config } from "./config.js";
 
 // A pool keeps a few database connections open and lends them out per query,
 // instead of opening a brand-new connection for every request (which is slow).
-export const pool = new pg.Pool({ connectionString: config.databaseUrl });
+export const pool = new pg.Pool({ connectionString: config.databaseUrl, max: config.databasePoolSize });
 
 // Postgres returns BIGINT columns as strings, because they can be larger than
 // JavaScript's safe number range. We convert them to BigInt so money math is exact.

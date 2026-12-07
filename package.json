@@ -8,11 +8,13 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "start": "node dist/src/server.js",
+    "start:cluster": "node dist/src/cluster.js",
     "db:start": "tsx scripts/db-start.ts",
     "db:migrate": "tsx scripts/migrate.ts",
     "keys": "tsx scripts/keys.ts",
     "worker": "tsx src/worker.ts",
     "receiver": "tsx scripts/receiver.ts",
+    "load": "tsc && tsx load/run.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
