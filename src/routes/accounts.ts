@@ -7,7 +7,7 @@ import { createAccount, getAccount } from "../ledger/service.js";
 
 export const accountsRouter = Router();
 
-const CreateAccountBody = z.object({
+export const CreateAccountBody = z.object({
   name: z.string().trim().min(1).max(100),
   currency: Currency,
   // Lets a system account (e.g. "Bank funding") go below zero, so it can be the

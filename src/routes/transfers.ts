@@ -8,7 +8,7 @@ import { getTransaction, transfer } from "../ledger/service.js";
 export const transfersRouter = Router();
 export const transactionsRouter = Router();
 
-const TransferBody = z.object({
+export const TransferBody = z.object({
   fromAccountId: Id,
   toAccountId: Id,
   amount: Amount,

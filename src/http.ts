@@ -41,6 +41,6 @@ export function requireIdempotencyKey(req: Request): string {
 
 // Reusable field rules.
 export const Id = z.uuid();
-export const Currency = z.string().regex(/^[A-Z]{3}$/, "Must be a 3-letter code like INR");
+export const Currency = z.string().regex(/^[A-Z]{3}$/, "Must be a 3-letter code like INR").meta({ examples: ["INR"] });
 // Money arrives as a whole number in the smallest unit: 50000 means ₹500.00.
-export const Amount = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+export const Amount = z.number().int().positive().max(Number.MAX_SAFE_INTEGER).meta({ examples: [50000] });

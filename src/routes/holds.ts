@@ -7,7 +7,7 @@ import { hashRequest, withIdempotency } from "../ledger/idempotency.js";
 
 export const holdsRouter = Router();
 
-const CreateHoldBody = z.object({
+export const CreateHoldBody = z.object({
   fromAccountId: Id,
   toAccountId: Id,
   amount: Amount,
@@ -15,7 +15,7 @@ const CreateHoldBody = z.object({
 });
 
 // amount is optional: leave it out to capture the full held amount.
-const CaptureBody = z.object({
+export const CaptureBody = z.object({
   amount: Amount.optional(),
 });
 

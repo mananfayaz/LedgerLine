@@ -1,7 +1,9 @@
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
+import swaggerUi from "swagger-ui-express";
 import { requireApiKey } from "./auth/middleware.js";
 import { AppError } from "./errors.js";
 import { bigintReplacer } from "./json.js";
+import { openApiDocument } from "./openapi/document.js";
 import { accountsRouter } from "./routes/accounts.js";
 import { deliveriesRouter } from "./routes/deliveries.js";
 import { eventsRouter } from "./routes/events.js";
@@ -23,6 +25,13 @@ export function createApp(): Express {
   app.get("/health", (_req, res) => {
     res.json({ status: "ok", uptimeSeconds: Math.round(process.uptime()) });
   });
+
+  // API documentation, open to everyone: the machine-readable description,
+  // and a web page made from it where requests can be tried out.
+  app.get("/openapi.json", (_req, res) => {
+    res.json(openApiDocument);
+  });
+  app.use("/docs", swaggerUi.serve, swaggerUi.setup(openApiDocument, { swaggerOptions: { persistAuthorization: true } }));
 
   // Everything below this line needs an API key. The key is checked before the
   // body is read, so strangers can't make us process their data.

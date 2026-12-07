@@ -23,7 +23,7 @@ const TimeZone = z.string().refine((tz) => {
   }
 }, "Must be a time zone like Asia/Kolkata or UTC");
 
-const CreateBody = z
+export const CreateBody = z
   .object({
     accountId: Id,
     periodStart: DateOnly,
@@ -63,7 +63,7 @@ reconciliationsRouter.get(
   }),
 );
 
-const ItemsQuery = z.object({
+export const ItemsQuery = z.object({
   status: z.enum(ITEM_STATUSES).optional(),
   limit: z.coerce.number().int().min(1).max(500).default(100),
   after: z.coerce.number().int().positive().optional(), // an item id from the previous page

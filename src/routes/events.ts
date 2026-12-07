@@ -7,7 +7,7 @@ import { EVENT_TYPES, getEvent, listEvents } from "../ledger/events.js";
 export const eventsRouter = Router();
 
 // Query strings are always text, so numbers are converted ("coerced") here.
-const ListQuery = z.object({
+export const ListQuery = z.object({
   type: z.enum(EVENT_TYPES).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
   before: z.coerce.number().int().positive().optional(),

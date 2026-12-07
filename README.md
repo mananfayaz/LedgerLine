@@ -17,7 +17,8 @@ It handles the parts of moving money that are easy to get wrong: keeping every t
 - **Transactional outbox.** Every money movement records an event, and the webhook jobs for it, in the same database transaction. No event is lost, and none is sent for a payment that was rolled back.
 - **Signed webhooks with retries.** A separate worker delivers events signed with HMAC-SHA256, shares work safely between several workers (`FOR UPDATE SKIP LOCKED`), retries failures with exponential backoff and jitter, and blocks deliveries to private network addresses (SSRF).
 - **Bank reconciliation.** Upload a bank statement (CSV) and get a report of what matches, what differs and what is missing on either side. Amounts are parsed without floating point, a file with any bad line is rejected whole, and the database guarantees that no bank line or ledger entry is paired twice.
-- **201 tests, almost all against a real PostgreSQL.** The safeguards were checked by deliberately breaking them more than 110 times and confirming that the tests fail.
+- **OpenAPI 3.1 documentation that can't drift.** It's generated from the same Zod schemas that validate requests, served as an interactive page at `/docs`, and the tests check real responses from every route against it.
+- **207 tests, almost all against a real PostgreSQL.** The safeguards were checked by deliberately breaking them more than 140 times and confirming that the tests fail.
 
 ---
 
@@ -218,11 +219,16 @@ A failed delivery is tried again after about 1 minute, 5 minutes, 30 minutes, 2 
 **12. Reconciliation pairs the strongest evidence first, one-to-one.**
 An operator uploads the bank's statement for one of their accounts. Each bank line is paired with at most one ledger entry. First by **reference** (the bank's payment ID, such as a UTR, saved on the transfer): the same reference with a different amount is reported as `amount_differs`. Then by **amount and date**: equal amounts at most 2 days apart, because banks often book a payment a day or two later. Equally close pairs go first to the line with fewer options, so an early line can't take the only entry a later line could use. Entries from 2 days either side of the period are considered too, so a payment made on 31 March can pair with the bank's 1 April line, but unpaired ones from those extra days are left to the neighbouring statement. Dates are worked out in the bank's time zone (`Asia/Kolkata`, for example), because 1 a.m. on 1 April in India is still 31 March in UTC. Amounts are parsed as text into whole paise, never through floating point (`1.13 × 100` is `112.99999999999999`). The report is saved once and never changes, and the database itself refuses a report that pairs a line or an entry twice, uses another upload's line, or uses an entry from a different account.
 
+**13. The API documentation is generated, then checked against reality.**
+Hand-written API docs go out of date. Here, request rules are written once, as the Zod schemas that validate requests, and the OpenAPI document is generated from them. Responses are described with Zod too, as strict objects (no undocumented fields). The tests then call every route, success and error cases, and check each real response against the shape the document promises for that status code. They also check that every route in the app is documented and every documented route exists, and that the document passes the official OpenAPI 3.1 schema. A field added to a response but not to the docs fails the build.
+
 ---
 
 ## API
 
 Every request except `/health` needs an API key: `Authorization: Bearer sk_...`. Callers can only use what belongs to them.
+
+**Interactive documentation** is at [`/docs`](http://localhost:3000/docs) when the API is running: every route, its inputs, its responses and its errors, with a **Try it out** button (click **Authorize** and paste a key first). The same description, in OpenAPI 3.1 format, is at `/openapi.json` for tools that generate client code. Neither needs a key.
 
 | Method | Path | Description | Idempotency-Key |
 |---|---|---|---|
@@ -359,7 +365,7 @@ npm run db:start
 # Terminal 2
 npm run db:migrate                   # create the tables
 npm run keys create-operator "Bank"  # make an API key (shown once)
-npm run dev                          # API on http://localhost:3000
+npm run dev                          # API on http://localhost:3000, docs at /docs
 
 # Terminal 3: send webhooks
 npm run worker
@@ -401,9 +407,10 @@ The tests run against a real PostgreSQL database, not mocks, because most of the
 | Webhook subscriptions | Secrets are shown only once; unsafe URLs (private IPs, hex and IPv6 tricks, cloud metadata) are refused |
 | Delivery | Signatures verify; only matching, enabled subscriptions of involved clients get jobs; 8 concurrent workers deliver 20 events exactly once; a crashed worker's job is taken over; slow, silent, redirecting and endless responses are handled |
 | Retries | Backoff schedule and jitter; a recovering receiver gets the message; dead after 7 tries; manual resend |
+| API docs | Valid OpenAPI 3.1; every route documented and no extras; real success and error responses from all 22 routes match the documented shapes exactly; key, Idempotency-Key, path and query rules are listed |
 | Reconciliation | Exact paise parsing; quoted CSV fields; a bad line rejects the whole file; reference, amount-and-date and one-to-one pairing; time zones and month ends; duplicate and simultaneous uploads; a 10,000-line statement; operator-only and per-owner access; saved reports can't be changed |
 
-**The tests were checked by breaking the code.** More than 110 times, a safeguard was deliberately removed or weakened (a lock, an ownership filter, the signature, the retry schedule, the SSRF check, a reconciliation pairing rule and so on) to confirm that a test fails. When a break went unnoticed, it led to a new test or to removing code that turned out to do nothing. Two examples:
+**The tests were checked by breaking the code.** More than 140 times, a safeguard was deliberately removed or weakened (a lock, an ownership filter, the signature, the retry schedule, the SSRF check, a reconciliation pairing rule and so on) to confirm that a test fails. When a break went unnoticed, it led to a new test or to removing code that turned out to do nothing. Two examples:
 
 - **Without the row lock,** 12–13 of the 20 concurrent transfers succeeded and the balance went to −₹700 or −₹800.
 - **With a naive check-then-insert idempotency check,** several of the 10 simultaneous duplicate requests failed with server errors (500) instead of all receiving the same result.
@@ -446,6 +453,9 @@ src/
     statement.ts           reading and checking the CSV
     match.ts               pairing lines with entries (no database)
     service.ts             saving and reading reports
+  openapi/
+    schemas.ts             response shapes (Zod)
+    document.ts            builds the OpenAPI document from request and response schemas
   routes/                  HTTP layer: validation and responses
 scripts/                   local Postgres, migrations, API keys, pretend receiver
 test/                      tests (Vitest + Supertest), mostly against the database
@@ -463,6 +473,5 @@ test/                      tests (Vitest + Supertest), mostly against the databa
 
 ## Roadmap
 
-- OpenAPI documentation
 - Load testing with k6
 - Deployment to Azure

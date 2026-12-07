@@ -27,20 +27,20 @@ const WebhookUrl = z
 const EventTypes = z.array(z.enum(EVENT_TYPES)).min(1).max(20);
 const Description = z.string().trim().max(500);
 
-const DeliveriesQuery = z.object({
+export const DeliveriesQuery = z.object({
   status: z.enum(["pending", "delivered", "dead"]).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 
 // strictObject rejects unknown fields, so a typo like "event_types" is reported
 // instead of being quietly ignored.
-const CreateBody = z.strictObject({
+export const CreateBody = z.strictObject({
   url: WebhookUrl,
   eventTypes: EventTypes,
   description: Description.optional(),
 });
 
-const UpdateBody = z
+export const UpdateBody = z
   .strictObject({
     url: WebhookUrl.optional(),
     eventTypes: EventTypes.optional(),
