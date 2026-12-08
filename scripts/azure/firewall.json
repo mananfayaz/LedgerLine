@@ -1,0 +1,23 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "description": "Lets ONLY the web app's outbound addresses through the database firewall, one rule per address. Applied by scripts/azure/allow-app.ps1."
+  },
+  "parameters": {
+    "server": { "type": "string" },
+    "ips": { "type": "array" }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.DBforPostgreSQL/flexibleServers/firewallRules",
+      "apiVersion": "2024-08-01",
+      "name": "[format('{0}/app-out-{1}', parameters('server'), padLeft(string(add(copyIndex(), 1)), 2, '0'))]",
+      "copy": { "name": "rules", "count": "[length(parameters('ips'))]", "mode": "Serial", "batchSize": 1 },
+      "properties": {
+        "startIpAddress": "[parameters('ips')[copyIndex()]]",
+        "endIpAddress": "[parameters('ips')[copyIndex()]]"
+      }
+    }
+  ]
+}

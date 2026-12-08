@@ -1,5 +1,6 @@
 # Runs on every push and pull request: typecheck + the full test suite
 # against a real PostgreSQL server (the same major version as local dev).
+# On a push to main, if every test passes, it then deploys to Azure.
 name: CI
 
 on:
@@ -36,7 +37,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24 # the same version as Azure App Service
           cache: npm
 
       - name: Install dependencies
@@ -47,3 +48,72 @@ jobs:
 
       - name: Test
         run: npm test
+
+  deploy:
+    # Only after the tests pass, and only for main (never for pull requests).
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # One deploy at a time; a newer push waits instead of racing an older one.
+    concurrency: production
+    environment:
+      name: production
+      url: https://${{ vars.AZURE_WEBAPP_NAME }}.azurewebsites.net/docs
+
+    # id-token: write lets this job ask GitHub for a short-lived OIDC token,
+    # which Azure trusts for this repository's main branch only. No Azure
+    # password or key is stored in GitHub.
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Package (compiled code, migrations, production dependencies only)
+        run: |
+          mkdir -p release/dist
+          cp -r dist/src dist/scripts release/dist/
+          cp -r migrations package.json package-lock.json release/
+          cd release
+          npm ci --omit=dev --ignore-scripts
+          zip -qr ../release.zip .
+
+      - name: Sign in to Azure (OIDC, no stored secret)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to App Service
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ vars.AZURE_WEBAPP_NAME }}
+          package: release.zip
+
+      - name: Smoke test
+        # The free tier may take a while to start a cold app, and the app runs
+        # migrations before it listens, so allow a few minutes.
+        run: |
+          url="https://${{ vars.AZURE_WEBAPP_NAME }}.azurewebsites.net"
+          for i in $(seq 1 30); do
+            if curl -fsS "$url/health"; then echo; echo "Healthy after try $i"; break; fi
+            if [ "$i" = 30 ]; then echo "The app did not become healthy"; exit 1; fi
+            sleep 10
+          done
+          curl -fsS -o /dev/null "$url/openapi.json"
+          # A protected route must refuse a request without an API key.
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$url/accounts")" = 401
+          echo "Live: $url/docs"

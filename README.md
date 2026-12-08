@@ -19,6 +19,7 @@ It handles the parts of moving money that are easy to get wrong: keeping every t
 - **Bank reconciliation.** Upload a bank statement (CSV) and get a report of what matches, what differs and what is missing on either side. Amounts are parsed without floating point, a file with any bad line is rejected whole, and the database guarantees that no bank line or ledger entry is paired twice.
 - **OpenAPI 3.1 documentation that can't drift.** It's generated from the same Zod schemas that validate requests, served as an interactive page at `/docs`, and the tests check real responses from every route against it.
 - **Load tested with k6.** About 930 transfers per second (p95 86 ms) and 1,700 requests per second in a mixed workload on one laptop, with zero errors. After every run, a check confirms that no money was created or lost and that every payment k6 saw succeed is in the database, and no more.
+- **Deployed to Azure by CI/CD.** Every push to `main` runs the full test suite against PostgreSQL; only if it passes does GitHub Actions deploy to Azure App Service, signing in with OIDC (no Azure password or key is stored in GitHub), then smoke-test the live site. The database firewall admits only the app's own addresses.
 - **207 tests, almost all against a real PostgreSQL.** The safeguards were checked by deliberately breaking them more than 140 times and confirming that the tests fail.
 
 ---
@@ -387,6 +388,35 @@ Set `WEB_CONCURRENCY=2` first to use 2 API workers. Each run builds a separate `
 
 ---
 
+## Deployment
+
+**Live:** https://ledgerline-gh0rl.azurewebsites.net/docs (interactive API docs; every other route needs an API key).
+
+| Piece | Azure service | Details |
+|---|---|---|
+| API and webhook worker | App Service (Linux, Node 24), free F1 plan | One process, `src/main.ts`: runs migrations, serves the API and sends webhooks |
+| Database | Azure Database for PostgreSQL flexible server, Burstable B1ms | PostgreSQL 18, 32 GB, 7 days of backups, TLS with certificate checking (`sslmode=verify-full`) |
+
+**How a change reaches production.** A push to `main` runs the `test` job (typecheck and all 207 tests against PostgreSQL 18). Only if it passes does the `deploy` job run:
+
+1. **Build and package** the compiled code, the migrations and the production dependencies only.
+2. **Sign in to Azure with OIDC.** GitHub issues a short-lived token that Azure trusts only for this repository's `production` deploy job. There is no Azure password or key to leak or rotate, and the identity may deploy to this one web app and nothing else.
+3. **Deploy** to App Service. On start, the app applies any new migrations before it accepts requests. Each copy of the app takes a PostgreSQL advisory lock first, so two copies starting at once can never run the same migration twice (without the lock, two of three simultaneous starts crashed).
+4. **Smoke-test the live site:** `/health`, `/openapi.json`, and a request without a key must get 401.
+
+**Security.**
+
+- **The database password was never seen by a person or written to a file.** `scripts/azure/create-database.ps1` generates it, creates the server with it, and stores it only in the app's `DATABASE_URL` setting.
+- **The database firewall admits only the app's outbound addresses**, one rule per address (`scripts/azure/allow-app.ps1`), rather than "all of Azure".
+- **HTTPS only, TLS 1.2 or newer, FTP turned off.** `NODE_ENV=production` also refuses webhook URLs on the local machine.
+
+**Trade-offs of the free setup.**
+
+- **The free tier sleeps after about 20 minutes with no visitors,** so the first request after that takes a few seconds. Webhooks queued meanwhile wait safely in the outbox and go out when the app wakes.
+- **The app and the database are in different regions** (Central India and UAE North). The trial subscription was refused the database in Central India and the free app plan in UAE North, so every database query crosses between the two, adding roughly 30–40 ms each. The load-test numbers above were measured locally, not on this setup.
+
+---
+
 ## Running locally
 
 Requires **Node.js 20+**. No Docker is needed: `npm run db:start` downloads and runs a real PostgreSQL 18 server. If you prefer Docker, `docker compose up -d` does the same.
@@ -415,6 +445,7 @@ To watch webhooks arrive, subscribe with the URL `http://localhost:4000/hooks` a
 |---|---|
 | `npm run dev` | Start the API with auto-reload |
 | `npm start` / `npm run start:cluster` | Start the compiled API (`npm run build` first): one process, or one worker per CPU core (`WEB_CONCURRENCY` to choose) |
+| `npm run start:prod` | What Azure runs: migrations, then the API and the webhook worker in one process |
 | `npm run worker` | Start a webhook worker (several can run at once) |
 | `npm run db:start` | Start a local PostgreSQL (data is kept in `~/.ledgerline/pgdata`) |
 | `npm run db:migrate` | Apply new migrations from `migrations/` |
@@ -454,7 +485,7 @@ The tests run against a real PostgreSQL database, not mocks, because most of the
 
 This also exposed a subtle test problem. Database connections are opened lazily, which made the "concurrent" requests run one after another, so the original concurrency test passed even with the lock removed. The concurrency tests now open every connection first.
 
-CI runs the typecheck and full test suite against PostgreSQL 18 on every push.
+CI runs the typecheck and full test suite against PostgreSQL 18 on every push, and deploys to Azure only when they pass (see [Deployment](#deployment)).
 
 ---
 
@@ -472,6 +503,7 @@ migrations/                SQL migrations, applied in order
   008_delivery_retries.sql
   009_reconciliation.sql      statement uploads, lines and reports
 src/
+  main.ts                  production entry point: migrations, API and webhook worker in one process
   app.ts                   Express app, routes, error handler
   cluster.ts               runs one API worker per CPU core
   worker.ts                the webhook worker process
@@ -484,6 +516,7 @@ src/
   webhooks/
     endpoints.ts           subscriptions and secrets
     deliveries.ts          the delivery queue, retries and resending
+    worker-loop.ts         the sending loop, shared by worker.ts and main.ts
     send.ts                safe HTTP sending
     signature.ts           signing and verifying
     url.ts                 URL safety rules
@@ -496,6 +529,7 @@ src/
     document.ts            builds the OpenAPI document from request and response schemas
   routes/                  HTTP layer: validation and responses
 scripts/                   local Postgres, migrations, API keys, pretend receiver
+  azure/                   create the database (password never shown) and set its firewall
 load/
   run.ts                   builds the load database, starts the API, runs k6, checks the money
   k6/scenarios.js          the four load scenarios
@@ -514,4 +548,6 @@ test/                      tests (Vitest + Supertest), mostly against the databa
 
 ## Roadmap
 
-- Deployment to Azure
+- Move the app into the database's region (UAE North) once the subscription allows a plan there
+- Rate limiting per API key
+- Encrypt webhook secrets at rest
